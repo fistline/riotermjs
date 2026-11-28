@@ -72,7 +72,14 @@ export type {
   WireCursor,
   WireInput,
   Mods,
+  RowPos,
+  RowRange,
+  SearchMatch as RemoteSearchMatch,
+  LinkHit,
+  ScrollState,
+  SelectionKind,
 } from './remote.js';
+export { DEFAULT_WORD_SEPARATORS } from './remote.js';
 export { mountRemote } from './remote-dom.js';
 export type { MountRemoteOptions, RemoteHandle } from './remote-dom.js';
 export type { OpenOptions, RioTermHandle, LinkHandler } from './dom.js';

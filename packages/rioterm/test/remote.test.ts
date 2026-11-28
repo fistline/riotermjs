@@ -108,7 +108,7 @@ describe('RemoteScreen', () => {
 
   it('addresses rows by stable id: scrolling requests missing history, selection follows its row', () => {
     const asked: Array<[number, number]> = [];
-    const s = new RemoteScreen(10, 4, { requestRows: (start, count) => asked.push([start, count]) });
+    const s = new RemoteScreen(10, 4, { requestRows: (start, count) => asked.push([start, count]), overscan: 0 });
     const text = (id: number) => ({ x: 0, text: `r${id}`, widths: [...`r${id}`].map(() => 1) });
     const live = (top: number): WireLine[] => [0, 1, 2, 3].map((y) => ({ y, id: top + y, runs: [text(top + y)] }));
     s.apply(snapshot(live(10), { topId: 10 }));
@@ -138,7 +138,7 @@ describe('RemoteScreen', () => {
         { cols: 20, rows: 2, links: { '7': 'https://example.com/docs' } },
       ),
     );
-    expect(s.linkAt(0, 5)).toEqual({ uri: 'https://example.com/docs', startCol: 4, endCol: 7 });
+    expect(s.linkAt(0, 5)).toMatchObject({ uri: 'https://example.com/docs', kind: 'osc8', startCol: 4, endCol: 7 });
     expect(s.linkAt(0, 1)).toBeUndefined();
   });
 
