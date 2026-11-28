@@ -18,7 +18,7 @@ import {
   type Snapshot,
 } from './cells.js';
 import { GlyphAtlas, type GlyphAtlasStats } from './glyph-atlas.js';
-import type { Overlay, PredictionEngine } from './predict.js';
+import type { Overlay, OverlaySource } from './overlay.js';
 import { ColorResolver, defaultTheme, themeExtra, type Theme } from './theme.js';
 
 export type CursorStyle = 'block' | 'bar' | 'underline';
@@ -134,7 +134,7 @@ export class CanvasRenderer {
   private hoverLink: HoverRange | null = null;
 
   /** Optional predictive-echo overlay (mosh-style); set by open(). */
-  predictions: PredictionEngine | null = null;
+  predictions: OverlaySource | null = null;
 
   constructor(term: RenderSource, options: CanvasRendererOptions = {}) {
     this.term = term;

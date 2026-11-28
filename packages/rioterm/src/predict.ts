@@ -17,8 +17,9 @@
 
 import { CELL_WORDS, type Snapshot } from './cells.js';
 import type { Terminal } from './core.js';
+import type { Overlay, OverlayCell, OverlaySource, PredictionStyle } from './overlay.js';
 
-export type PredictionStyle = 'underline' | 'dim';
+export type { PredictionStyle } from './overlay.js';
 
 export interface PredictionOptions {
   /** Master switch. Default true (the engine is only created when asked for). */
@@ -35,25 +36,7 @@ export interface PredictionOptions {
   now?: () => number;
 }
 
-/** A drawable prediction the renderer composites over the grid. */
-export interface OverlayCell {
-  row: number;
-  col: number;
-  codepoint: number;
-  /** Mark it tentative (underline/dim) because the link is slow. */
-  flagged: boolean;
-  /**
-   * A predicted deletion: the renderer masks this cell with the theme
-   * background instead of drawing a glyph (codepoint is 0). Never a grid write.
-   */
-  erase?: boolean;
-}
-
-export interface Overlay {
-  cells: OverlayCell[];
-  /** The predicted cursor (frontier); null hands the cursor back to the grid. */
-  cursor: { row: number; col: number } | null;
-}
+export type { Overlay, OverlayCell } from './overlay.js';
 
 /** One predicted glyph. Tagged with an epoch so tentative lines can be held. */
 interface CellPrediction {
@@ -213,7 +196,7 @@ export class PredictionStats {
   }
 }
 
-export class PredictionEngine {
+export class PredictionEngine implements OverlaySource {
   private term: Terminal;
   private enabled: boolean;
   private latencyThreshold: number;

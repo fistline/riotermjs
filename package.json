@@ -12,6 +12,7 @@
     "dev": "npm run dev -w docs",
     "build:docs": "npm run build -w docs",
     "deploy:cf": "PAGES_BASE=/ npm run build -w docs && cd docs && npx wrangler pages deploy dist --project-name riotermjs",
-    "check:remote-no-wasm": "node scripts/check-remote-no-wasm.mjs"
+    "check:remote-no-wasm": "node scripts/check-remote-no-wasm.mjs",
+    "check:remote-types-standalone": "node scripts/check-remote-types-standalone.mjs"
   }
 }

@@ -7,8 +7,10 @@
 // side-effect and dynamic) and fails when a reached file names librio_wasm
 // or a .wasm file, or when its source map lists src/core.ts or anything
 // under wasm/. A missing dist or source map is "unable to verify" (exit 2),
-// never a pass. Declaration files are reported, not failed: they are types
-// only (see the note printed below).
+// never a pass. The declarations (dist/remote-entry.d.ts and the .d.ts
+// chunks it imports) must not name the wasm glue either: a consumer
+// without wasm/ has to typecheck them. Building them without wasm/ is
+// scripts/check-remote-types-standalone.mjs.
 
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -63,10 +65,27 @@ if (problems.length) {
 }
 console.log(`OK: rioterm/remote loads ${files.length} file(s) without the wasm core: ${files.join(', ')}`);
 
-const dts = join(dist, 'remote-entry.d.ts');
-if (existsSync(dts) && WASM_TEXT.test(readFileSync(dts, 'utf8'))) {
-  console.log(
-    'note: remote-entry.d.ts imports wasm/librio_wasm.js types (CanvasRendererOptions.prediction ' +
-      '-> PredictionEngine -> Terminal); types only, nothing is loaded at run time',
-  );
+// Declarations: the same walk over .d.ts imports (no source maps there).
+const dtsSeen = new Set();
+const dtsQueue = [join(dist, 'remote-entry.d.ts')];
+while (dtsQueue.length) {
+  const file = dtsQueue.pop();
+  if (dtsSeen.has(file)) continue;
+  dtsSeen.add(file);
+  if (!existsSync(file)) {
+    console.error(`unable to verify: ${relative(root, file)} is missing`);
+    process.exit(2);
+  }
+  const text = readFileSync(file, 'utf8');
+  if (WASM_TEXT.test(text)) problems.push(`${relative(root, file)}: refers to the wasm core (${text.match(WASM_TEXT)[0]})`);
+  for (const m of text.matchAll(IMPORT)) {
+    const target = resolve(dirname(file), m[1].replace(/\.js$/, '.d.ts'));
+    if (relative(dist, target).startsWith('..')) problems.push(`${relative(root, file)}: imports ${relative(root, target)}`);
+    else dtsQueue.push(target);
+  }
 }
+if (problems.length) {
+  console.error(`FAIL: rioterm/remote declarations reach the wasm core\n  ${problems.join('\n  ')}`);
+  process.exit(1);
+}
+console.log(`OK: its declarations (${[...dtsSeen].map((f) => relative(dist, f)).sort().join(', ')}) do not name the wasm core`);

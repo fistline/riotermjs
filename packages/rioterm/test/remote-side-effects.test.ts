@@ -21,19 +21,19 @@ const FORBIDDEN = ['navigator.clipboard', 'window.open'];
 
 /**
  * Every module the remote entry loads at run time: relative imports and
- * re-exports, minus `import type` / `export type` (erased; canvas.ts names
- * predict.ts's types, which name core.ts's).
+ * re-exports, minus `import type` / `export type` (erased at build). With
+ * `types`, the type-only edges too: what its .d.ts build has to read.
  */
-function remoteGraph(): string[] {
+function remoteGraph(types = false, from = 'remote-entry.ts'): string[] {
   const seen = new Set<string>();
   const visit = (file: string) => {
     if (seen.has(file)) return;
     seen.add(file);
     for (const m of src(file).matchAll(/^(import|export)(\s+type)?\b[^;]*?from\s+'\.\/([\w-]+)\.js'/gms)) {
-      if (!m[2]) visit(`${m[3]}.ts`);
+      if (types || !m[2]) visit(`${m[3]}.ts`);
     }
   };
-  visit('remote-entry.ts');
+  visit(from);
   return [...seen].sort();
 }
 
@@ -51,6 +51,15 @@ describe('remote path side effects (A9)', () => {
     }
     // Positive control: the check does see the wasm path's own clipboard use.
     expect(src('dom.ts').includes('navigator.clipboard')).toBe(true);
+  });
+
+  it('even type-only imports stay off core.ts, so the .d.ts builds without wasm/', () => {
+    const graph = remoteGraph(true);
+    expect(graph).toEqual(expect.arrayContaining(['canvas.ts', 'overlay.ts', 'wire.ts']));
+    for (const wasmSide of ['core.ts', 'predict.ts', 'dom.ts', 'keys.ts']) expect(graph).not.toContain(wasmSide);
+    // Positive control: type-only edges are followed (predict.ts names core.ts's Terminal).
+    expect(remoteGraph(true, 'predict.ts')).toContain('core.ts');
+    expect(remoteGraph(false, 'predict.ts')).not.toContain('core.ts');
   });
 
   describe('copy without a host callback', () => {
