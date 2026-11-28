@@ -1,0 +1,130 @@
+{
+  "type": "snapshot",
+  "seq": 0,
+  "epoch": 0,
+  "topId": 0,
+  "cols": 24,
+  "rows": 6,
+  "scrollbackLen": 0,
+  "cursor": {
+    "row": 4,
+    "col": 4,
+    "visible": true,
+    "shape": "block"
+  },
+  "altScreen": false,
+  "modes": {
+    "mouse": "none",
+    "wheelToProgram": false,
+    "bracketedPaste": false,
+    "focusEvents": false
+  },
+  "title": "rich",
+  "links": [
+    {
+      "id": 1,
+      "uri": "https://moum.dev/x"
+    }
+  ],
+  "lines": [
+    {
+      "y": 0,
+      "id": 0,
+      "mark": "prompt",
+      "runs": [
+        {
+          "x": 0,
+          "text": "$ "
+        },
+        {
+          "x": 2,
+          "text": "red",
+          "fg": "ansi:1",
+          "flags": 1
+        },
+        {
+          "x": 5,
+          "text": " "
+        },
+        {
+          "x": 6,
+          "text": "bg",
+          "bg": "#010203"
+        }
+      ]
+    },
+    {
+      "y": 1,
+      "id": 1,
+      "runs": [
+        {
+          "x": 0,
+          "text": "한글 👩‍💻 é|",
+          "widths": [
+            2,
+            2,
+            1,
+            2,
+            0,
+            0,
+            1,
+            1,
+            0,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "y": 2,
+      "id": 2,
+      "runs": [
+        {
+          "x": 0,
+          "text": "link",
+          "link": 1
+        },
+        {
+          "x": 4,
+          "text": " "
+        },
+        {
+          "x": 5,
+          "text": "ul",
+          "flags": 12
+        },
+        {
+          "x": 7,
+          "text": "  ",
+          "bg": "ansi:4"
+        }
+      ]
+    },
+    {
+      "y": 3,
+      "id": 3,
+      "wrapped": true,
+      "runs": [
+        {
+          "x": 0,
+          "text": "012345678901234567890123"
+        }
+      ]
+    },
+    {
+      "y": 4,
+      "id": 4,
+      "runs": [
+        {
+          "x": 0,
+          "text": "4567"
+        }
+      ]
+    },
+    {
+      "y": 5,
+      "id": 5,
+      "runs": []
+    }
+  ]
+}
