@@ -89,6 +89,8 @@ export type {
 } from './remote.js';
 export { DEFAULT_WORD_SEPARATORS } from './remote.js';
 export { mountRemote } from './remote-dom.js';
+export { renderStaticRows } from './static-rows.js';
+export type { StaticRows, StaticRowsOptions } from './static-rows.js';
 export type { MountRemoteOptions, RemoteHandle, LinkModifier } from './remote-dom.js';
 export { A11yMirror } from './a11y.js';
 export type { A11yMirrorOptions, A11ySource } from './a11y.js';
