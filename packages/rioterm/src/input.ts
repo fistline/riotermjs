@@ -36,6 +36,12 @@ export interface InputSink {
 export interface InputOptions {
   /** Preedit text while composing; null when composition ends. */
   preedit?: (text: string | null) => void;
+  /**
+   * Right before input in flight (a commit) is cleared from the textarea,
+   * in the same task: the clear is an editor state change, so the browser
+   * reports the caret where the textarea is placed by then.
+   */
+  beforeClear?: () => void;
 }
 
 export interface InputHandle {
@@ -116,7 +122,9 @@ export function attachInput(
   };
 
   const clearTextarea = () => {
-    if (!composing) textarea.value = '';
+    if (composing || textarea.value === '') return;
+    options.beforeClear?.();
+    textarea.value = '';
   };
 
   const listeners: Array<[string, EventListener]> = [];
@@ -301,10 +309,10 @@ export function echoCells(text: string): number | null {
  * 6-10 ms after the commit, but 35-60 ms whenever an unrelated long task of
  * the host page runs first (measured 30-50 ms tasks after each commit), so the
  * next syllable sat on the one just committed for that long. So a commit
- * moves the caret at once to where its echo will put the cursor
- * ({@link expectEcho}): the commit's own clear of the textarea is the value
- * change that reports it, before any other task. The painted cursor wins
- * again as soon as it moves, or after ECHO_MS if no echo moves it.
+ * moves the caret to where its echo will put the cursor ({@link expectEcho})
+ * when the input layer clears the commit from the textarea (the next task, before the
+ * echo): that clear is the value change that reports it. The painted cursor
+ * wins again as soon as it moves, or after ECHO_MS if no echo moves it.
  */
 export class PreeditOverlay {
   readonly element: HTMLElement;
@@ -419,10 +427,12 @@ export class PreeditOverlay {
       if (now) this.follow(now);
     }, ECHO_MS);
     this.expected = prev ? { from: prev.from, to: [...prev.to, to], timer } : { from: cursor, to: [to], timer };
-    // A commit leaves its text in the textarea until the input layer clears
-    // it; that clear reports this caret. An already empty one is nudged.
-    if (this.composing() || !this.place(to)) return;
-    if (this.textarea.value === '') this.reportCaret();
+    // The commit is still in the textarea: the input layer's clear places the
+    // caret (beforeClear -> follow) and reports it. Moving it now would report
+    // the caret after the uncleared text, a cell or more too far right
+    // (measured: +14 px for 한). An already empty textarea is placed now.
+    if (this.composing() || this.textarea.value !== '') return;
+    if (this.place(to)) this.reportCaret();
   }
 
   private dropExpected(): void {

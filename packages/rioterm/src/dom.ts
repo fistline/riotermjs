@@ -184,6 +184,7 @@ export async function open(
         preedit.place(preedit.caret(renderer.cursorRect()));
         preedit.show(text);
       },
+      beforeClear: () => preedit.follow(renderer.cursorRect()),
     },
   );
   disposers.push(() => input.dispose());

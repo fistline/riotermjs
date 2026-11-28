@@ -557,7 +557,7 @@ describe('IME placement: the input textarea follows the cursor', () => {
     comp(ta, 'compositionend', text);
   };
 
-  it('WebKitGTK commit-only input: the caret moves to where the echo will put the cursor at the commit, before the echo', async () => {
+  it('WebKitGTK commit-only input: the commit's clear reports the caret where the echo will put the cursor, before the echo', async () => {
     const { h, container, sent } = mount();
     const ta = container.querySelector('textarea')!;
     const cw = h.renderer.cellWidth;
@@ -567,15 +567,21 @@ describe('IME placement: the input textarea follows the cursor', () => {
     h.renderer.render();
     await wait(120); // past the trailing report of the focus + first frame
     const writes = valueWrites(ta);
+    const leftAtWrite: string[] = [];
+    const record = Object.getOwnPropertyDescriptor(ta, 'value')!;
+    Object.defineProperty(ta, 'value', { configurable: true, get: record.get, set(v: string) { leftAtWrite.push(ta.style.left); record.set!.call(this, v); } });
     // The key that commits 한 also starts the next syllable's preedit, which the
     // IME draws at the caret it knows now: the echo has not been painted yet.
     commitOnly(ta, '한');
     expect(sent.filter((e) => e.type === 'text')).toEqual([{ type: 'text', data: '한' }]);
-    expect(ta.style.left).toBe(`${11 * cw}px`);
+    // Not moved while the commit is still in the textarea (the caret would be reported after it).
+    expect(ta.style.left).toBe(`${9 * cw}px`);
     writes.length = 0;
+    leftAtWrite.length = 0;
     await wait(0);
-    // The commit's own clear is the value change that reports the moved caret.
+    // The commit's clear is the value change that reports the caret: placed by then.
     expect(writes).toEqual(['']);
+    expect(leftAtWrite).toEqual([`${11 * cw}px`]);
     expect(ta.value).toBe('');
     // The echo lands where predicted: nothing moves, nothing more is reported.
     writes.length = 0;
@@ -599,8 +605,8 @@ describe('IME placement: the input textarea follows the cursor', () => {
     const echoes: number[] = [];
     for (const syllable of ['한', '글', '한', '글']) {
       commitOnly(ta, syllable);
+      await wait(0); // the commit's clear
       caretAtCommit.push(parseFloat(ta.style.left) / cw);
-      await wait(0);
       // The echo is painted only after the next syllable started (late frame).
       echoes.push(9 + 2 * (echoes.length + 1));
     }
@@ -625,8 +631,8 @@ describe('IME placement: the input textarea follows the cursor', () => {
     h.renderer.render();
     await wait(120);
     commitOnly(ta, '한');
-    expect(ta.style.left).toBe(`${11 * cw}px`);
     await wait(0);
+    expect(ta.style.left).toBe(`${11 * cw}px`);
     const writes = valueWrites(ta);
     // Output that leaves the cursor put does not end the prediction.
     h.apply(prompt(9, { lines: live(0, ['IME-READY', 'x', '', '']) }));
@@ -637,7 +643,7 @@ describe('IME placement: the input textarea follows the cursor', () => {
     expect(writes).toEqual([' ', '']);
   });
 
-  it('the echo going somewhere else wins at once (a program that moves the cursor its own way)', () => {
+  it('the echo going somewhere else wins at once (a program that moves the cursor its own way)', async () => {
     const { h, container } = mount();
     const ta = container.querySelector('textarea')!;
     const cw = h.renderer.cellWidth;
@@ -646,13 +652,14 @@ describe('IME placement: the input textarea follows the cursor', () => {
     h.apply(prompt(9));
     h.renderer.render();
     commitOnly(ta, '한');
+    await wait(0);
     expect(ta.style.left).toBe(`${11 * cw}px`);
     h.apply(prompt(4));
     h.renderer.render();
     expect(ta.style.left).toBe(`${4 * cw}px`);
   });
 
-  it('no prediction when the echo width is unsure or would wrap: the caret waits for the echo', () => {
+  it('no prediction when the echo width is unsure or would wrap: the caret waits for the echo', async () => {
     const { h, container } = mount();
     const ta = container.querySelector('textarea')!;
     const cw = h.renderer.cellWidth;
@@ -661,12 +668,15 @@ describe('IME placement: the input textarea follows the cursor', () => {
     h.apply(prompt(9));
     h.renderer.render();
     commitOnly(ta, '😀'); // emoji: width depends on the VT
+    await wait(0);
     expect(ta.style.left).toBe(`${9 * cw}px`);
     commitOnly(ta, 'e\u0301'); // a combining mark
+    await wait(0);
     expect(ta.style.left).toBe(`${9 * cw}px`);
     h.apply(prompt(COLS - 2));
     h.renderer.render();
     commitOnly(ta, '한'); // ends on the last column: wrap-pending, not col + 2
+    await wait(0);
     expect(ta.style.left).toBe(`${(COLS - 2) * cw}px`);
   });
 

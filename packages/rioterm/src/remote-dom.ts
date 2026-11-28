@@ -270,6 +270,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
           overlay.place(overlay.caret(renderer.cursorRect()));
           overlay.show(text);
         },
+        beforeClear: () => overlay.follow(renderer.cursorRect()),
       },
     );
     input = handle;
