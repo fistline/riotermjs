@@ -172,6 +172,13 @@ export interface LinkHit {
   startCol: number;
   endLine: number;
   endCol: number;
+  /**
+   * What the user sees as the link: an OSC 8 link's cell text (joined across
+   * soft wraps where the same target continues), a detected URL's own text.
+   * A host compares it with `uri` before opening — the program chooses an
+   * OSC 8 target freely, so the text may show a different place.
+   */
+  text: string;
 }
 
 /** Where this view looks; restore it with restoreScroll(). */
@@ -936,7 +943,17 @@ export class RemoteScreen implements RenderSource {
     const row = this.rowsById.get(id);
     if (!row) return undefined;
     const osc = row.links?.find((l) => col >= l.start && col <= l.end);
-    if (osc) return { uri: osc.uri, kind: 'osc8', line, startCol: osc.start, endLine: line, endCol: osc.end };
+    if (osc) {
+      return {
+        uri: osc.uri,
+        kind: 'osc8',
+        line,
+        startCol: osc.start,
+        endLine: line,
+        endCol: osc.end,
+        text: this.oscLinkText(id, osc),
+      };
+    }
     if (!this.detectUrls) return undefined;
     const [[startId]] = this.lineBounds(id);
     const hits = this.urlsOfLine(startId);
@@ -950,7 +967,39 @@ export class RemoteScreen implements RenderSource {
       startCol: hit.start[1],
       endLine: hit.end[0] - top,
       endCol: hit.end[1],
+      text: hit.uri,
     };
+  }
+
+  /**
+   * Visible text of an OSC 8 segment, extended over soft wraps while the
+   * neighbouring row continues the same target from/to the row edge.
+   */
+  private oscLinkText(id: number, seg: { start: number; end: number; uri: string }): string {
+    const cols = this.options.cols;
+    const at = (rowId: number, pick: (l: { start: number; end: number; uri: string }) => boolean) =>
+      this.rowsById.get(rowId)?.links?.find((l) => l.uri === seg.uri && pick(l));
+    let text = this.rowText(this.rowsById.get(id)!, seg.start, seg.end, false);
+    // Backwards: the previous row wraps into this one and its link reaches its last column.
+    let first = seg;
+    for (let prev = id - 1, n = 0; first.start === 0 && n < 16; prev--, n++) {
+      const row = this.rowsById.get(prev);
+      const l = row?.wrapped ? at(prev, (x) => x.end >= cols - 1) : undefined;
+      if (!row || !l) break;
+      text = this.rowText(row, l.start, l.end, false) + text;
+      first = l;
+    }
+    // Forwards: this row wraps and the next row's link starts at column 0.
+    let last = seg;
+    for (let next = id, n = 0; last.end >= cols - 1 && n < 16; next++, n++) {
+      if (!this.rowsById.get(next)?.wrapped) break;
+      const row = this.rowsById.get(next + 1);
+      const l = row ? at(next + 1, (x) => x.start === 0) : undefined;
+      if (!row || !l) break;
+      text += this.rowText(row, l.start, l.end, false);
+      last = l;
+    }
+    return text.replace(/ +$/, '');
   }
 
   /** URLs of the logical line starting at `startId`, cached until any row changes. */

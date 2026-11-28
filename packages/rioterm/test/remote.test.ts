@@ -145,8 +145,30 @@ describe('RemoteScreen', () => {
         { cols: 20, rows: 2, links: [{ id: 7, uri: 'https://example.com/docs' }] },
       ),
     );
-    expect(s.linkAt(0, 5)).toMatchObject({ uri: 'https://example.com/docs', kind: 'osc8', startCol: 4, endCol: 7 });
+    expect(s.linkAt(0, 5)).toMatchObject({ uri: 'https://example.com/docs', kind: 'osc8', startCol: 4, endCol: 7, text: 'docs' });
     expect(s.linkAt(0, 1)).toBeUndefined();
+  });
+
+  it('reports the text a link shows, so a host can tell it from the target', () => {
+    // OSC 8 text that wraps keeps one text; a detected URL's text is the URL.
+    const s = new RemoteScreen(10, 3);
+    s.apply(
+      snapshot(
+        [
+          { y: 0, wrapped: true, runs: [{ x: 0, text: 'go ' }, { x: 3, text: 'https:/', link: 1 }] },
+          { y: 1, runs: [{ x: 0, text: '/a.io', link: 1 }, { x: 5, text: ' ok' }] },
+          { y: 2, runs: [{ x: 0, text: 'x ' }, { x: 2, text: 'here', link: 2 }] },
+        ],
+        { cols: 10, rows: 3, links: [{ id: 1, uri: 'https://a.io' }, { id: 2, uri: 'https://evil.example/' }] },
+      ),
+    );
+    expect(s.linkAt(0, 4)).toMatchObject({ kind: 'osc8', text: 'https://a.io' });
+    expect(s.linkAt(1, 1)).toMatchObject({ kind: 'osc8', text: 'https://a.io' });
+    expect(s.linkAt(2, 3)).toMatchObject({ kind: 'osc8', uri: 'https://evil.example/', text: 'here' });
+
+    const u = new RemoteScreen(30, 1);
+    u.apply(snapshot([{ y: 0, runs: [{ x: 0, text: 'see https://e.org/a.' }] }], { cols: 30, rows: 1 }));
+    expect(u.linkAt(0, 6)).toMatchObject({ kind: 'url', uri: 'https://e.org/a', text: 'https://e.org/a' });
   });
 
   it('drives CanvasRenderer: one damaged row repaints one row', () => {

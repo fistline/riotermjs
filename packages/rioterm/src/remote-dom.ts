@@ -45,8 +45,12 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   requestRows?: (startRowId: number, count: number) => void;
   /** Rows fetched beyond the viewport on each side. Default: one screen. */
   overscan?: number;
-  /** Link activation (OSC 8 or detected URL). Without it, links are not interactive. */
-  onLink?: (uri: string, info: { kind: LinkHit['kind']; event: MouseEvent }) => void;
+  /**
+   * Link activation (OSC 8 or detected URL). Without it, links are not interactive.
+   * `text` is what the user saw as the link (LinkHit.text) — compare it with `uri`
+   * before opening an OSC 8 link whose text shows another place.
+   */
+  onLink?: (uri: string, info: { kind: LinkHit['kind']; text: string; event: MouseEvent }) => void;
   /** Modifier that arms link hover/activation. 'mod' = Cmd on macOS, Ctrl elsewhere. Default 'none'. */
   linkModifier?: LinkModifier;
   /** Detect plain-text URLs. Default true. */
@@ -394,7 +398,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
       // A click, not a drag: activate the link under it.
       const { col, row } = renderer.cellAt(e.clientX, e.clientY);
       const link = screen.linkAt(row, col);
-      if (link && options.onLink && modifierHeld(e, linkModifier)) options.onLink(link.uri, { kind: link.kind, event: e });
+      if (link && options.onLink && modifierHeld(e, linkModifier)) options.onLink(link.uri, { kind: link.kind, text: link.text, event: e });
       return;
     }
     if (options.copyOnSelect) copy();

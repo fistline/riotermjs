@@ -184,7 +184,14 @@ describe('per-view selection', () => {
 describe('links', () => {
   it('activates on click with the modifier only, and underlines while armed', () => {
     const opened: string[] = [];
-    const { h, mouse, container } = mount({ onLink: (u) => opened.push(u), linkModifier: 'ctrl' });
+    const texts: string[] = [];
+    const { h, mouse, container } = mount({
+      onLink: (u, info) => {
+        opened.push(u);
+        texts.push(info.text);
+      },
+      linkModifier: 'ctrl',
+    });
     h.apply(snapshot(0, ['x https://e.org/a', '', '', '']));
     container.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 5 * h.renderer.cellWidth + 1, clientY: 1 }));
     expect((h.renderer as unknown as { hoverLink: unknown }).hoverLink).toBeNull();
@@ -196,6 +203,7 @@ describe('links', () => {
     mouse('mousedown', 0, 5, { ctrlKey: true });
     mouse('mouseup', 0, 5, { ctrlKey: true });
     expect(opened).toEqual(['https://e.org/a']);
+    expect(texts).toEqual(['https://e.org/a']);
   });
 });
 
