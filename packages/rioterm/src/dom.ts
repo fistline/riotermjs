@@ -34,6 +34,13 @@ export interface OpenOptions extends TerminalOptions, CanvasRendererOptions {
    * object to tune the latency threshold / style. Default off.
    */
   predictiveEcho?: boolean | PredictionOptions;
+  /**
+   * What to do when a program writes the clipboard with OSC 52:
+   * 'allow' (default) writes the system clipboard, 'deny' drops it, a
+   * function receives the text so the embedder applies its own policy
+   * (prompt, size cap, origin check).
+   */
+  clipboardWrite?: 'allow' | 'deny' | ((text: string) => void);
 }
 
 export interface RioTermHandle {
@@ -180,9 +187,13 @@ export async function open(
   disposers.push(() => input.dispose());
 
   // OSC 52 writes from programs go to the system clipboard when allowed.
-  terminal.onClipboardWrite((text) => {
-    void navigator.clipboard?.writeText(text).catch(() => {});
-  });
+  const clipboardPolicy = options.clipboardWrite ?? 'allow';
+  if (clipboardPolicy !== 'deny') {
+    terminal.onClipboardWrite((text) => {
+      if (typeof clipboardPolicy === 'function') clipboardPolicy(text);
+      else void navigator.clipboard?.writeText(text).catch(() => {});
+    });
+  }
 
   // OSC 8 hyperlink activation, default: confirm then open.
   const activateLink =
