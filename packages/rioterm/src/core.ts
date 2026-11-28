@@ -3,43 +3,16 @@
 // consume snapshot() and subscribe to onUpdate.
 
 import init, { RioTerm, type InitInput } from '../wasm/librio_wasm.js';
+import {
+  CELL_WORDS,
+  type Disposable,
+  type Selection,
+  type Snapshot,
+} from './cells.js';
 
-export const CELL_WORDS = 4;
-
-// Color kinds in packed cell words (kind << 24 | payload).
-export const COLOR_NAMED = 0;
-export const COLOR_INDEXED = 1;
-export const COLOR_RGB = 2;
-
-// StyleFlags bits (rio-vt crosswords/style.rs).
-export const STYLE_INVERSE = 1 << 0;
-export const STYLE_BOLD = 1 << 1;
-export const STYLE_ITALIC = 1 << 2;
-export const STYLE_DIM = 1 << 3;
-export const STYLE_HIDDEN = 1 << 4;
-export const STYLE_STRIKEOUT = 1 << 5;
-export const STYLE_UNDERLINE = 1 << 6;
-export const STYLE_DOUBLE_UNDERLINE = 1 << 7;
-export const STYLE_UNDERCURL = 1 << 8;
-export const STYLE_DOTTED_UNDERLINE = 1 << 9;
-export const STYLE_DASHED_UNDERLINE = 1 << 10;
-export const STYLE_ANY_UNDERLINE =
-  STYLE_UNDERLINE |
-  STYLE_DOUBLE_UNDERLINE |
-  STYLE_UNDERCURL |
-  STYLE_DOTTED_UNDERLINE |
-  STYLE_DASHED_UNDERLINE;
-
-// Wide-char state in bits 21-22 of the codepoint word.
-export const WIDE_NARROW = 0;
-export const WIDE_WIDE = 1;
-export const WIDE_SPACER = 2;
-
-// Set in the codepoint word when the cell carries a grapheme cluster
-// (mode 2027): the word's codepoint is only the cluster base, and the
-// full text comes from Terminal.clusterText(). Renderers that ignore
-// the bit keep drawing bases.
-export const CELL_HAS_CLUSTER = 1 << 23;
+// The cell format and renderer-facing types live in cells.ts (no wasm
+// import), so renderers can be fed from a non-wasm source too.
+export * from './cells.js';
 
 export interface TerminalOptions {
   cols?: number;
@@ -61,30 +34,6 @@ export interface TerminalOptions {
   detectUrls?: boolean;
 }
 
-export interface Selection {
-  startLine: number;
-  startCol: number;
-  endLine: number;
-  endCol: number;
-  isBlock: boolean;
-}
-
-export interface Snapshot {
-  cols: number;
-  rows: number;
-  /** rows * cols * CELL_WORDS packed u32 words, row-major. */
-  cells: Uint32Array;
-  cursorLine: number;
-  cursorCol: number;
-  /** False when the program hid the cursor (CSI ?25l); don't paint it. */
-  cursorVisible: boolean;
-  displayOffset: number;
-  altScreen: boolean;
-  selection: Selection | null;
-  /** Rows changed since the previous snapshot. */
-  dirtyRows: boolean[];
-}
-
 /**
  * One search hit. Lines are buffer coordinates: 0 is the top of the
  * scrollback, `historySize()` is the first viewport row of the live
@@ -97,7 +46,6 @@ export interface SearchMatch {
   endCol: number;
 }
 
-export type Disposable = { dispose(): void };
 
 let wasmReady: Promise<void> | undefined;
 

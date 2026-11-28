@@ -27,6 +27,7 @@ export type {
   Selection,
   SearchMatch,
   Disposable,
+  RenderSource,
 } from './core.js';
 
 export { ColorResolver, buildPalette, defaultTheme } from './theme.js';

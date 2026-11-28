@@ -2,7 +2,7 @@
 // colors; the theme lives here (matching how canario resolves them on the
 // Swift side). Named payloads are rio-vt NamedColor discriminants.
 
-import { COLOR_INDEXED, COLOR_NAMED, COLOR_RGB } from './core.js';
+import { COLOR_INDEXED, COLOR_NAMED, COLOR_RGB } from './cells.js';
 
 export interface Theme {
   foreground: string;

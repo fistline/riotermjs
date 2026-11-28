@@ -15,9 +15,9 @@ import {
   STYLE_ANY_UNDERLINE,
   WIDE_SPACER,
   CELL_HAS_CLUSTER,
+  type RenderSource,
   type Snapshot,
-  type Terminal,
-} from './core.js';
+} from './cells.js';
 import { ColorResolver, defaultTheme, type Theme } from './theme.js';
 
 export interface DOMRendererOptions {
@@ -33,7 +33,7 @@ export class DOMRenderer {
   readonly cellWidth: number;
   readonly cellHeight: number;
 
-  private term: Terminal;
+  private term: RenderSource;
   private colors: ColorResolver;
   private theme: Theme;
   private rowsHost: HTMLElement;
@@ -46,7 +46,7 @@ export class DOMRenderer {
   private raf = 0;
   private sub: { dispose(): void };
 
-  constructor(term: Terminal, options: DOMRendererOptions = {}) {
+  constructor(term: RenderSource, options: DOMRendererOptions = {}) {
     this.term = term;
     this.theme = options.theme ?? defaultTheme;
     this.colors = new ColorResolver(this.theme);

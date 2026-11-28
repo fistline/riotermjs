@@ -12,9 +12,9 @@ import {
   STYLE_STRIKEOUT,
   WIDE_SPACER,
   CELL_HAS_CLUSTER,
+  type RenderSource,
   type Snapshot,
-  type Terminal,
-} from './core.js';
+} from './cells.js';
 import type { Overlay, PredictionEngine } from './predict.js';
 import { ColorResolver, defaultTheme, type Theme } from './theme.js';
 
@@ -36,7 +36,7 @@ export class CanvasRenderer {
     return this.canvas;
   }
 
-  private term: Terminal;
+  private term: RenderSource;
   private ctx: CanvasRenderingContext2D;
   private colors: ColorResolver;
   private opts: Required<CanvasRendererOptions>;
@@ -49,7 +49,7 @@ export class CanvasRenderer {
   /** Optional predictive-echo overlay (mosh-style); set by open(). */
   predictions: PredictionEngine | null = null;
 
-  constructor(term: Terminal, options: CanvasRendererOptions = {}) {
+  constructor(term: RenderSource, options: CanvasRendererOptions = {}) {
     this.term = term;
     this.opts = {
       fontFamily:

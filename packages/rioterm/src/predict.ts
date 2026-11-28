@@ -15,7 +15,8 @@
 // and SRTT / glitch based display gating. All of it stays an overlay: the
 // authoritative grid is only ever read, never mutated.
 
-import { CELL_WORDS, type Snapshot, type Terminal } from './core.js';
+import { CELL_WORDS, type Snapshot } from './cells.js';
+import type { Terminal } from './core.js';
 
 export type PredictionStyle = 'underline' | 'dim';
 
