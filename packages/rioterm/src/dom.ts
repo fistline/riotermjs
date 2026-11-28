@@ -185,6 +185,14 @@ export async function open(
     },
   );
   disposers.push(() => input.dispose());
+  // Keep the textarea on the cursor between compositions (PreeditOverlay.follow).
+  preedit.composing = () => input.composing;
+  const follow = renderer.onCursorMove(() => preedit.follow(renderer.cursorRect()));
+  disposers.push(() => {
+    follow.dispose();
+    preedit.dispose();
+  });
+  on(textarea, 'focus', () => preedit.follow(renderer.cursorRect()));
 
   // OSC 52 writes from programs go to the system clipboard when allowed.
   const clipboardPolicy = options.clipboardWrite ?? 'allow';
@@ -289,6 +297,7 @@ export async function open(
   if (options.fit !== false) {
     observer = new ResizeObserver(() => {
       renderer.fit(parent.clientWidth, parent.clientHeight);
+      preedit.follow(renderer.cursorRect(), true);
     });
     observer.observe(parent);
   }

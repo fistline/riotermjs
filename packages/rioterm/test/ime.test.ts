@@ -284,4 +284,22 @@ describe('open() — wasm terminal receives IME commits', () => {
     handle.dispose();
     parent.remove();
   });
+  it('the textarea follows the cursor as output moves it (before any composition)', async () => {
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    const handle = await open(parent, { renderer: 'dom', fit: false, autoFocus: false });
+    const textarea = parent.querySelector('textarea')!;
+    const cw = handle.renderer.cellWidth;
+    handle.terminal.write('IME-READY');
+    handle.renderer.render();
+    // DOM cells are measured in fractional px.
+    const px = (v: string) => parseFloat(v);
+    expect(px(textarea.style.left)).toBeCloseTo(9 * cw, 3);
+    handle.terminal.write('\r\n한');
+    handle.renderer.render();
+    expect(px(textarea.style.left)).toBeCloseTo(2 * cw, 3);
+    expect(px(textarea.style.top)).toBeCloseTo(handle.renderer.cellHeight, 3);
+    handle.dispose();
+    parent.remove();
+  });
 });

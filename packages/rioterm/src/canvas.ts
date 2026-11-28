@@ -338,6 +338,26 @@ export class CanvasRenderer {
   }
 
   private lastSnap: Snapshot | undefined;
+  private cursorListeners: Array<() => void> = [];
+  /** Cursor cell and cell size last handed to cursor listeners. */
+  private notifiedCursor = { line: -1, col: -1, w: 0, h: 0 };
+
+  /**
+   * Called after a painted frame in which the cursor cell (or the cell size:
+   * font, dpr) changed, so a mount can keep its input element on the cursor
+   * (IME placement). Not called for frames where it stayed put.
+   */
+  onCursorMove(fn: () => void): { dispose(): void } {
+    this.cursorListeners.push(fn);
+    return { dispose: () => void (this.cursorListeners = this.cursorListeners.filter((f) => f !== fn)) };
+  }
+
+  private notifyCursor(line: number, col: number): void {
+    const n = this.notifiedCursor;
+    if (n.line === line && n.col === col && n.w === this.cellWidth && n.h === this.cellHeight) return;
+    this.notifiedCursor = { line, col, w: this.cellWidth, h: this.cellHeight };
+    for (const fn of this.cursorListeners) fn();
+  }
 
   /** CSS font shorthand of the regular face (IME preedit overlay). */
   get fontCss(): string {
@@ -534,6 +554,7 @@ export class CanvasRenderer {
 
     if (hasOverlay) this.renderPredictions(overlay!, cw, ch);
     this.opts.onPaint?.({ rows: painted, ms: performance.now() - t0 });
+    this.notifyCursor(snap.cursorLine, snap.cursorCol);
   }
 
   private renderPredictions(overlay: Overlay, cw: number, ch: number): void {

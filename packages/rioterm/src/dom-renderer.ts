@@ -202,6 +202,20 @@ export class DOMRenderer {
     } else {
       this.cursorEl.style.display = 'none';
     }
+    const n = this.notifiedCursor;
+    if (n.line !== snap.cursorLine || n.col !== snap.cursorCol) {
+      this.notifiedCursor = { line: snap.cursorLine, col: snap.cursorCol };
+      for (const fn of this.cursorListeners) fn();
+    }
+  }
+
+  private cursorListeners: Array<() => void> = [];
+  private notifiedCursor = { line: -1, col: -1 };
+
+  /** Called after a frame that moved the cursor cell (see CanvasRenderer.onCursorMove). */
+  onCursorMove(fn: () => void): { dispose(): void } {
+    this.cursorListeners.push(fn);
+    return { dispose: () => void (this.cursorListeners = this.cursorListeners.filter((f) => f !== fn)) };
   }
 
   /** Cursor cell in CSS px relative to the element (IME placement). */

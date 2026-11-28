@@ -259,6 +259,8 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
         focus: (focused) => {
           renderer.setFocused(focused);
           send({ type: 'focus', focused });
+          // The browser reports the caret on focus: be on the cursor by then.
+          if (focused) overlay.follow(renderer.cursorRect());
         },
       },
       {
@@ -270,6 +272,15 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
     );
     input = handle;
     disposers.push(() => handle.dispose());
+    // Keep the textarea on the cursor between compositions: the IME
+    // (candidate window, and the preedit itself when the page has none)
+    // opens wherever it is when the next composition starts.
+    overlay.composing = () => handle.composing;
+    const follow = renderer.onCursorMove(() => overlay.follow(renderer.cursorRect()));
+    disposers.push(() => {
+      follow.dispose();
+      overlay.dispose();
+    });
   } else {
     // Observers can select and copy; they own no input surface.
     container.tabIndex = 0;
@@ -535,6 +546,8 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
   const fitBox = () => {
     if (owner) {
       renderer.fit(parent.clientWidth, parent.clientHeight);
+      // The host moved or resized the view: the caret moved on screen.
+      preedit?.follow(renderer.cursorRect(), true);
       return;
     }
     const w = screen.options.cols * renderer.cellWidth;

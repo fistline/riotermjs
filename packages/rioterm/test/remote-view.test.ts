@@ -21,7 +21,7 @@ import {
   type WireModes,
 } from '../src/remote-entry.js';
 import { installRecordingContext, type RecordingContext } from './canvas-context.js';
-import { NO_MODES, wireFrame, type LooseFrame, type LooseLine } from './wire-frames.js';
+import { NO_MODES, cursorAt, wireFrame, type LooseFrame, type LooseLine } from './wire-frames.js';
 
 const COLS = 20;
 const ROWS = 4;
@@ -500,6 +500,126 @@ describe('input events a view sends', () => {
     expect(seen).toEqual(['x']);
     const obs = mount({ role: 'observer' });
     expect(obs.h.composing).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------ IME placement
+
+describe('IME placement: the input textarea follows the cursor', () => {
+  /** Record programmatic writes of the textarea's value (the caret re-report). */
+  function valueWrites(ta: HTMLTextAreaElement): string[] {
+    let proto: object | null = ta;
+    let desc: PropertyDescriptor | undefined;
+    while (proto && !(desc = Object.getOwnPropertyDescriptor(proto, 'value'))) proto = Object.getPrototypeOf(proto);
+    const writes: string[] = [];
+    Object.defineProperty(ta, 'value', {
+      configurable: true,
+      get() {
+        return desc!.get!.call(this);
+      },
+      set(v: string) {
+        writes.push(v);
+        desc!.set!.call(this, v);
+      },
+    });
+    return writes;
+  }
+  const comp = (ta: HTMLElement, type: string, data: string) => {
+    const e = new Event(type);
+    Object.defineProperty(e, 'data', { value: data });
+    ta.dispatchEvent(e);
+  };
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const prompt = (col: number, extra: LooseFrame = {}) => damage(0, ['IME-READY', '', '', ''], { cursor: cursorAt(0, col), ...extra });
+
+  it('sits on the cursor cell before any composition starts, and moves with each damage frame', () => {
+    const { h, container } = mount();
+    const ta = container.querySelector('textarea')!;
+    const cw = h.renderer.cellWidth;
+    const ch = h.renderer.cellHeight;
+    h.apply(snapshot(0, ['', '', '', '']));
+    h.apply(damage(0, ['', 'IME-READY', '', ''], { cursor: cursorAt(1, 9) }));
+    h.renderer.render();
+    expect([ta.style.left, ta.style.top, ta.style.height]).toEqual([`${9 * cw}px`, `${ch}px`, `${ch}px`]);
+    // The echo of a wide syllable moves the cursor two cells: so does the textarea.
+    h.apply(damage(0, ['', 'IME-READY한', '', ''], { cursor: cursorAt(1, 11) }));
+    h.renderer.render();
+    expect(ta.style.left).toBe(`${11 * cw}px`);
+    // compositionstart finds it already there.
+    comp(ta, 'compositionstart', '');
+    expect(ta.style.left).toBe(`${11 * cw}px`);
+    comp(ta, 'compositionend', '');
+  });
+
+  it('WebKitGTK commit-only input: one commit, then the caret is re-reported where the echo put the cursor', async () => {
+    const { h, container, sent } = mount();
+    const ta = container.querySelector('textarea')!;
+    const cw = h.renderer.cellWidth;
+    h.apply(snapshot(0, ['', '', '', '']));
+    ta.focus();
+    h.apply(prompt(9));
+    h.renderer.render();
+    const writes = valueWrites(ta);
+    await wait(120); // past the trailing report of the focus + first frame
+    // wry turns in-page preedit off: the page sees only compositionend.
+    comp(ta, 'compositionend', '한');
+    expect(sent.filter((e) => e.type === 'text')).toEqual([{ type: 'text', data: '한' }]);
+    await wait(0); // the commit's own clear of the textarea
+    writes.length = 0;
+    h.apply(prompt(11));
+    h.renderer.render();
+    expect(ta.style.left).toBe(`${11 * cw}px`);
+    // Re-reported at once (a no-op value change), with no input event and no second commit.
+    expect(writes).toEqual([' ', '']);
+    expect(ta.value).toBe('');
+    expect(sent.filter((e) => e.type === 'text')).toEqual([{ type: 'text', data: '한' }]);
+  });
+
+  it('a burst moving the cursor every frame re-reports at most once per 50 ms, the last position included', async () => {
+    const { h, container } = mount();
+    const ta = container.querySelector('textarea')!;
+    const cw = h.renderer.cellWidth;
+    h.apply(snapshot(0, ['', '', '', '']));
+    ta.focus();
+    await wait(60);
+    const writes = valueWrites(ta);
+    for (let col = 1; col <= 5; col++) {
+      h.apply(prompt(col));
+      h.renderer.render();
+    }
+    expect(writes).toEqual([' ', '']); // leading edge only
+    expect(ta.style.left).toBe(`${5 * cw}px`);
+    await wait(70);
+    expect(writes).toEqual([' ', '', ' ', '']); // one trailing report
+  });
+
+  it('no re-report while composing, unfocused, or when a frame leaves the cursor put', async () => {
+    const { h, container } = mount();
+    const ta = container.querySelector('textarea')!;
+    const cw = h.renderer.cellWidth;
+    h.apply(snapshot(0, ['', '', '', '']));
+    const writes = valueWrites(ta);
+    // Unfocused: the textarea still follows, but nothing is reported.
+    h.apply(prompt(3));
+    h.renderer.render();
+    expect(ta.style.left).toBe(`${3 * cw}px`);
+    expect(writes).toEqual([]);
+    ta.focus();
+    await wait(60);
+    writes.length = 0;
+    // Same cursor, new text: nothing moves.
+    h.apply(prompt(3, { lines: live(0, ['IME-READY!', '', '', '']) }));
+    h.renderer.render();
+    expect(writes).toEqual([]);
+    // An open composition owns the textarea: output moving the cursor leaves it alone.
+    comp(ta, 'compositionstart', '');
+    comp(ta, 'compositionupdate', 'ㅎ');
+    h.apply(prompt(7));
+    h.renderer.render();
+    expect(ta.style.left).toBe(`${3 * cw}px`);
+    await wait(60);
+    expect(writes).toEqual([]);
+    comp(ta, 'compositionend', 'ㅎ');
   });
 });
 

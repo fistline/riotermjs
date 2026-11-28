@@ -237,12 +237,32 @@ export function attachInput(
   };
 }
 
+/** At most one caret re-report per this many ms while the cursor keeps moving (output bursts). */
+const REPORT_MS = 50;
+
 /**
  * Keep the (invisible) textarea on the cursor cell so the OS places the
  * IME candidate window there, and paint the preedit over the cell.
+ *
+ * Moving the textarea is not enough on WebKitGTK: it tells the input method
+ * where the caret is (GtkIMContext cursor location -> IBus SetCursorLocation)
+ * only when the editor state changes, not when the element moves. With
+ * in-page preedit off (wry/Tauri) the IME draws the preedit itself at that
+ * location, so a stale one puts it where the cursor was. Measured on
+ * WebKitGTK 4.1 + IBus with in-page preedit off: a move alone, and
+ * setSelectionRange to the same collapsed caret, report nothing; a value
+ * change reports at once; a blur/focus cycle reports but restarts the input
+ * context (and the host sees focus events). So {@link follow} re-reports with
+ * a no-op value change on the empty textarea. GTK itself drops moves under
+ * 10 px from the last reported point (a one-cell step of a narrow font).
  */
 export class PreeditOverlay {
   readonly element: HTMLElement;
+  private placed = { x: NaN, y: NaN, height: NaN };
+  private lastReport = -Infinity;
+  private reportTimer: ReturnType<typeof setTimeout> | undefined;
+  /** True while an IME composition is open: the textarea is the IME's then. Set by the mount. */
+  composing: () => boolean = () => false;
 
   constructor(
     private textarea: HTMLTextAreaElement,
@@ -272,15 +292,60 @@ export class PreeditOverlay {
     if (style.lineHeight !== undefined) st.lineHeight = `${style.lineHeight}px`;
   }
 
-  /** Move the textarea (and the overlay) to a cell rect in container px. */
-  place(rect: { x: number; y: number; height: number }): void {
-    Object.assign(this.textarea.style, {
-      left: `${rect.x}px`,
-      top: `${rect.y}px`,
-      height: `${rect.height}px`,
-    });
-    this.element.style.left = `${rect.x}px`;
-    this.element.style.top = `${rect.y}px`;
+  /**
+   * Move the textarea (and the overlay) to a cell rect in container px.
+   * Writes styles only when the rect changed; returns whether it did.
+   */
+  place(rect: { x: number; y: number; height: number }): boolean {
+    const p = this.placed;
+    if (p.x === rect.x && p.y === rect.y && p.height === rect.height) return false;
+    this.placed = { x: rect.x, y: rect.y, height: rect.height };
+    const left = `${rect.x}px`;
+    const top = `${rect.y}px`;
+    const ta = this.textarea.style;
+    ta.left = left;
+    ta.top = top;
+    ta.height = `${rect.height}px`;
+    this.element.style.left = left;
+    this.element.style.top = top;
+    return true;
+  }
+
+  /**
+   * Outside composition: keep the textarea on the cursor and make the
+   * browser report the new caret to the input method (see the class note).
+   * `moved` forces the report when the textarea stayed put in its container
+   * but the container itself moved (host layout change).
+   */
+  follow(rect: { x: number; y: number; height: number }, moved = false): void {
+    if (this.composing()) return;
+    if (this.place(rect) || moved) this.reportCaret();
+  }
+
+  /** Leading edge at once, then at most one per REPORT_MS with a trailing report. */
+  private reportCaret(): void {
+    if (this.reportTimer !== undefined) return;
+    const wait = this.lastReport + REPORT_MS - performance.now();
+    if (wait <= 0) {
+      this.nudge();
+      return;
+    }
+    this.reportTimer = setTimeout(() => {
+      this.reportTimer = undefined;
+      this.nudge();
+    }, wait);
+  }
+
+  private nudge(): void {
+    const ta = this.textarea;
+    // Only an empty, focused textarea: anything in it is input in flight
+    // (a commit not yet cleared, a first jamo held for compositionstart),
+    // and clearing it would also report the caret anyway.
+    if (this.composing() || ta.ownerDocument.activeElement !== ta || ta.value !== '') return;
+    this.lastReport = performance.now();
+    // Programmatic value changes fire no input event.
+    ta.value = ' ';
+    ta.value = '';
   }
 
   show(text: string | null): void {
@@ -291,5 +356,10 @@ export class PreeditOverlay {
     }
     this.element.textContent = text;
     this.element.style.display = '';
+  }
+
+  dispose(): void {
+    clearTimeout(this.reportTimer);
+    this.reportTimer = undefined;
   }
 }
