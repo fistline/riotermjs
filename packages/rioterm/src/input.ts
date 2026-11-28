@@ -239,6 +239,43 @@ export function attachInput(
 
 /** At most one caret re-report per this many ms while the cursor keeps moving (output bursts). */
 const REPORT_MS = 50;
+/** How long the caret a commit predicted waits for the echo before the painted cursor wins again. */
+const ECHO_MS = 500;
+
+type CellRect = { x: number; y: number; height: number };
+
+/** East Asian Wide/Fullwidth ranges a commit is likely to hold (coarse; outside them = unsure). */
+function isWideCodepoint(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) || // Hangul Jamo, leading consonants (medial/final are width 0)
+    (cp >= 0x2e80 && cp <= 0x303e) || // CJK radicals .. CJK symbols and punctuation
+    (cp >= 0x3041 && cp <= 0x33ff) || // Kana, Bopomofo, Hangul Compatibility Jamo .. CJK Compatibility
+    (cp >= 0x3400 && cp <= 0x4dbf) || // CJK Extension A
+    (cp >= 0x4e00 && cp <= 0x9fff) || // CJK Unified Ideographs
+    (cp >= 0xa960 && cp <= 0xa97f) || // Hangul Jamo Extended-A
+    (cp >= 0xac00 && cp <= 0xd7a3) || // Hangul Syllables
+    (cp >= 0xf900 && cp <= 0xfaff) || // CJK Compatibility Ideographs
+    (cp >= 0xfe30 && cp <= 0xfe4f) || // CJK Compatibility Forms
+    (cp >= 0xff01 && cp <= 0xff60) || // Fullwidth Forms
+    (cp >= 0xffe0 && cp <= 0xffe6)
+  );
+}
+
+/**
+ * Cells a program's echo of `text` advances the cursor, or null when that is
+ * not certain (controls, combining marks, emoji, ambiguous width): then the
+ * caret is not predicted and waits for the echo.
+ */
+export function echoCells(text: string): number | null {
+  let cells = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    if (cp >= 0x20 && cp < 0x7f) cells += 1;
+    else if (isWideCodepoint(cp)) cells += 2;
+    else return null;
+  }
+  return cells > 0 ? cells : null;
+}
 
 /**
  * Keep the (invisible) textarea on the cursor cell so the OS places the
@@ -255,14 +292,34 @@ const REPORT_MS = 50;
  * context (and the host sees focus events). So {@link follow} re-reports with
  * a no-op value change on the empty textarea. GTK itself drops moves under
  * 10 px from the last reported point (a one-cell step of a narrow font).
+ *
+ * Following the painted cursor still leaves the commit of a Korean syllable
+ * late: the key that commits it also starts the next syllable's preedit, and
+ * the IME draws that preedit at the caret it knows at that moment, while the
+ * cursor moves only when the program's echo is painted (commit -> PTY ->
+ * echo -> frame -> paint). Real app (WebKitGTK + IBus): the echo is painted
+ * 6-10 ms after the commit, but 35-60 ms whenever an unrelated long task of
+ * the host page runs first (measured 30-50 ms tasks after each commit), so the
+ * next syllable sat on the one just committed for that long. So a commit
+ * moves the caret at once to where its echo will put the cursor
+ * ({@link expectEcho}): the commit's own clear of the textarea is the value
+ * change that reports it, before any other task. The painted cursor wins
+ * again as soon as it moves, or after ECHO_MS if no echo moves it.
  */
 export class PreeditOverlay {
   readonly element: HTMLElement;
   private placed = { x: NaN, y: NaN, height: NaN };
   private lastReport = -Infinity;
   private reportTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * Commits whose echo is in flight: the painted cursor was `from`, each
+   * commit's echo moves it to the next cell of `to` (in order).
+   */
+  private expected: { from: CellRect; to: CellRect[]; timer: ReturnType<typeof setTimeout> } | undefined;
   /** True while an IME composition is open: the textarea is the IME's then. Set by the mount. */
   composing: () => boolean = () => false;
+  /** The painted cursor cell (container px). Set by the mount; read when a prediction expires. */
+  cursor: () => CellRect | undefined = () => undefined;
 
   constructor(
     private textarea: HTMLTextAreaElement,
@@ -296,7 +353,7 @@ export class PreeditOverlay {
    * Move the textarea (and the overlay) to a cell rect in container px.
    * Writes styles only when the rect changed; returns whether it did.
    */
-  place(rect: { x: number; y: number; height: number }): boolean {
+  place(rect: CellRect): boolean {
     const p = this.placed;
     if (p.x === rect.x && p.y === rect.y && p.height === rect.height) return false;
     this.placed = { x: rect.x, y: rect.y, height: rect.height };
@@ -317,9 +374,60 @@ export class PreeditOverlay {
    * `moved` forces the report when the textarea stayed put in its container
    * but the container itself moved (host layout change).
    */
-  follow(rect: { x: number; y: number; height: number }, moved = false): void {
+  follow(rect: CellRect, moved = false): void {
     if (this.composing()) return;
-    if (this.place(rect) || moved) this.reportCaret();
+    if (this.place(this.caret(rect)) || moved) this.reportCaret();
+  }
+
+  /**
+   * Where the caret belongs given the painted cursor cell: the cell a commit
+   * predicted while its echo is in flight (the painted cursor has not moved
+   * since), else the painted cursor.
+   */
+  caret(cursor: CellRect): CellRect {
+    const e = this.expected;
+    if (!e) return cursor;
+    const same = (r: CellRect) => r.x === cursor.x && r.y === cursor.y && r.height === cursor.height;
+    if (same(e.from)) return e.to[e.to.length - 1];
+    // An earlier commit's echo landed where predicted; later ones are still in flight.
+    const landed = e.to.findIndex(same);
+    if (landed >= 0 && landed < e.to.length - 1) {
+      e.from = e.to[landed];
+      e.to = e.to.slice(landed + 1);
+      return e.to[e.to.length - 1];
+    }
+    this.dropExpected();
+    return cursor;
+  }
+
+  /**
+   * Text was committed at the painted cursor `cursor`: move the caret now to
+   * where the program's echo will put the cursor (see the class note). No
+   * prediction when the width is uncertain or the echo would wrap.
+   */
+  expectEcho(text: string, cursor: CellRect, cellWidth: number, cols: number): void {
+    const cells = echoCells(text);
+    if (cells === null || !(cellWidth > 0)) return;
+    const base = this.caret(cursor); // a commit before the previous one's echo
+    if (Math.round(base.x / cellWidth) + cells >= cols) return;
+    const to = { x: base.x + cells * cellWidth, y: base.y, height: base.height };
+    const prev = this.expected;
+    clearTimeout(prev?.timer);
+    const timer = setTimeout(() => {
+      this.expected = undefined;
+      const now = this.cursor();
+      if (now) this.follow(now);
+    }, ECHO_MS);
+    this.expected = prev ? { from: prev.from, to: [...prev.to, to], timer } : { from: cursor, to: [to], timer };
+    // A commit leaves its text in the textarea until the input layer clears
+    // it; that clear reports this caret. An already empty one is nudged.
+    if (this.composing() || !this.place(to)) return;
+    if (this.textarea.value === '') this.reportCaret();
+  }
+
+  private dropExpected(): void {
+    clearTimeout(this.expected?.timer);
+    this.expected = undefined;
   }
 
   /** Leading edge at once, then at most one per REPORT_MS with a trailing report. */
@@ -361,5 +469,6 @@ export class PreeditOverlay {
   dispose(): void {
     clearTimeout(this.reportTimer);
     this.reportTimer = undefined;
+    this.dropExpected();
   }
 }

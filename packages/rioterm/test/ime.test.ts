@@ -8,6 +8,7 @@
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { attachInput, open, type InputSink } from '../src/index.js';
+import { echoCells } from '../src/input.js';
 import { ensureWasm } from './helpers.js';
 
 beforeAll(ensureWasm);
@@ -269,6 +270,26 @@ describe('attachInput — composition', () => {
   });
 });
 
+describe('echoCells — how far a commit\'s echo moves the cursor', () => {
+  it('Hangul syllables, compatibility jamo, kana and ideographs are two cells; ASCII one', () => {
+    expect(echoCells('한')).toBe(2);
+    expect(echoCells('한글')).toBe(4);
+    expect(echoCells('ㄱ')).toBe(2);
+    expect(echoCells('か')).toBe(2);
+    expect(echoCells('漢')).toBe(2);
+    expect(echoCells('Ａ')).toBe(2);
+    expect(echoCells('a')).toBe(1);
+    expect(echoCells('한a')).toBe(3);
+  });
+  it('unsure widths are not predicted: combining jamo and marks, emoji, controls, empty', () => {
+    expect(echoCells('\u1161')).toBeNull(); // medial jamo (width 0)
+    expect(echoCells('e\u0301')).toBeNull();
+    expect(echoCells('😀')).toBeNull();
+    expect(echoCells('\r')).toBeNull();
+    expect(echoCells('')).toBeNull();
+  });
+});
+
 describe('open() — wasm terminal receives IME commits', () => {
   it('a Korean composition reaches onData as UTF-8 once', async () => {
     const parent = document.createElement('div');
@@ -281,6 +302,26 @@ describe('open() — wasm terminal receives IME commits', () => {
     textarea.dispatchEvent(composition('compositionupdate', '한'));
     textarea.dispatchEvent(composition('compositionend', '한'));
     expect(new TextDecoder().decode(new Uint8Array(out))).toBe('한');
+    handle.dispose();
+    parent.remove();
+  });
+  it('an IME commit moves the textarea to where the echo will put the cursor, before the echo', async () => {
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    const handle = await open(parent, { renderer: 'dom', fit: false, autoFocus: false });
+    const textarea = parent.querySelector('textarea')!;
+    const cw = handle.renderer.cellWidth;
+    const px = (v: string) => parseFloat(v);
+    handle.terminal.write('IME-READY');
+    handle.renderer.render();
+    expect(px(textarea.style.left)).toBeCloseTo(9 * cw, 3);
+    // WebKitGTK with in-page preedit off: the commit only.
+    textarea.dispatchEvent(composition('compositionend', '한'));
+    expect(px(textarea.style.left)).toBeCloseTo(11 * cw, 3);
+    // The echo lands there.
+    handle.terminal.write('한');
+    handle.renderer.render();
+    expect(px(textarea.style.left)).toBeCloseTo(11 * cw, 3);
     handle.dispose();
     parent.remove();
   });

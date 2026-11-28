@@ -251,6 +251,8 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
         text: (data) => {
           send({ type: 'text', data });
           afterInput();
+          // IME commits: the caret goes where the echo will put the cursor (PreeditOverlay note).
+          overlay.expectEcho(data, renderer.cursorRect(), renderer.cellWidth, screen.options.cols);
         },
         paste: (data) => {
           send({ type: 'paste', data });
@@ -265,7 +267,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
       },
       {
         preedit(text) {
-          overlay.place(renderer.cursorRect());
+          overlay.place(overlay.caret(renderer.cursorRect()));
           overlay.show(text);
         },
       },
@@ -276,6 +278,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
     // (candidate window, and the preedit itself when the page has none)
     // opens wherever it is when the next composition starts.
     overlay.composing = () => handle.composing;
+    overlay.cursor = () => renderer.cursorRect();
     const follow = renderer.onCursorMove(() => overlay.follow(renderer.cursorRect()));
     disposers.push(() => {
       follow.dispose();

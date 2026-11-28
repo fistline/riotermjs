@@ -551,7 +551,13 @@ describe('IME placement: the input textarea follows the cursor', () => {
     comp(ta, 'compositionend', '');
   });
 
-  it('WebKitGTK commit-only input: one commit, then the caret is re-reported where the echo put the cursor', async () => {
+  /** WebKitGTK with in-page preedit off: the commit is inserted into the textarea, then compositionend. */
+  const commitOnly = (ta: HTMLTextAreaElement, text: string) => {
+    ta.value = text; // insertFromComposition (ignored by the input layer)
+    comp(ta, 'compositionend', text);
+  };
+
+  it('WebKitGTK commit-only input: the caret moves to where the echo will put the cursor at the commit, before the echo', async () => {
     const { h, container, sent } = mount();
     const ta = container.querySelector('textarea')!;
     const cw = h.renderer.cellWidth;
@@ -559,20 +565,128 @@ describe('IME placement: the input textarea follows the cursor', () => {
     ta.focus();
     h.apply(prompt(9));
     h.renderer.render();
-    const writes = valueWrites(ta);
     await wait(120); // past the trailing report of the focus + first frame
-    // wry turns in-page preedit off: the page sees only compositionend.
-    comp(ta, 'compositionend', '한');
+    const writes = valueWrites(ta);
+    // The key that commits 한 also starts the next syllable's preedit, which the
+    // IME draws at the caret it knows now: the echo has not been painted yet.
+    commitOnly(ta, '한');
     expect(sent.filter((e) => e.type === 'text')).toEqual([{ type: 'text', data: '한' }]);
-    await wait(0); // the commit's own clear of the textarea
+    expect(ta.style.left).toBe(`${11 * cw}px`);
+    writes.length = 0;
+    await wait(0);
+    // The commit's own clear is the value change that reports the moved caret.
+    expect(writes).toEqual(['']);
+    expect(ta.value).toBe('');
+    // The echo lands where predicted: nothing moves, nothing more is reported.
     writes.length = 0;
     h.apply(prompt(11));
     h.renderer.render();
     expect(ta.style.left).toBe(`${11 * cw}px`);
-    // Re-reported at once (a no-op value change), with no input event and no second commit.
-    expect(writes).toEqual([' ', '']);
-    expect(ta.value).toBe('');
+    await wait(60);
+    expect(writes).toEqual([]);
     expect(sent.filter((e) => e.type === 'text')).toEqual([{ type: 'text', data: '한' }]);
+  });
+
+  it('a late echo (a long host task before the frame) does not hold the caret back: 한글한글 at 9 lands on 11, 13, 15, 17', async () => {
+    const { h, container } = mount();
+    const ta = container.querySelector('textarea')!;
+    const cw = h.renderer.cellWidth;
+    h.apply(snapshot(0, ['', '', '', '']));
+    ta.focus();
+    h.apply(prompt(9));
+    h.renderer.render();
+    const caretAtCommit: number[] = [];
+    const echoes: number[] = [];
+    for (const syllable of ['한', '글', '한', '글']) {
+      commitOnly(ta, syllable);
+      caretAtCommit.push(parseFloat(ta.style.left) / cw);
+      await wait(0);
+      // The echo is painted only after the next syllable started (late frame).
+      echoes.push(9 + 2 * (echoes.length + 1));
+    }
+    expect(caretAtCommit).toEqual([11, 13, 15, 17]);
+    // The echoes arrive late, in order: the caret never steps back to a cell already committed.
+    const seen: number[] = [];
+    for (const col of echoes) {
+      h.apply(prompt(col));
+      h.renderer.render();
+      seen.push(parseFloat(ta.style.left) / cw);
+    }
+    expect(seen).toEqual([17, 17, 17, 17]);
+  });
+
+  it('a commit the program does not echo: the painted cursor wins again after 500 ms, and is re-reported', async () => {
+    const { h, container } = mount();
+    const ta = container.querySelector('textarea')!;
+    const cw = h.renderer.cellWidth;
+    h.apply(snapshot(0, ['', '', '', '']));
+    ta.focus();
+    h.apply(prompt(9));
+    h.renderer.render();
+    await wait(120);
+    commitOnly(ta, '한');
+    expect(ta.style.left).toBe(`${11 * cw}px`);
+    await wait(0);
+    const writes = valueWrites(ta);
+    // Output that leaves the cursor put does not end the prediction.
+    h.apply(prompt(9, { lines: live(0, ['IME-READY', 'x', '', '']) }));
+    h.renderer.render();
+    expect(ta.style.left).toBe(`${11 * cw}px`);
+    await wait(520);
+    expect(ta.style.left).toBe(`${9 * cw}px`);
+    expect(writes).toEqual([' ', '']);
+  });
+
+  it('the echo going somewhere else wins at once (a program that moves the cursor its own way)', () => {
+    const { h, container } = mount();
+    const ta = container.querySelector('textarea')!;
+    const cw = h.renderer.cellWidth;
+    h.apply(snapshot(0, ['', '', '', '']));
+    ta.focus();
+    h.apply(prompt(9));
+    h.renderer.render();
+    commitOnly(ta, '한');
+    expect(ta.style.left).toBe(`${11 * cw}px`);
+    h.apply(prompt(4));
+    h.renderer.render();
+    expect(ta.style.left).toBe(`${4 * cw}px`);
+  });
+
+  it('no prediction when the echo width is unsure or would wrap: the caret waits for the echo', () => {
+    const { h, container } = mount();
+    const ta = container.querySelector('textarea')!;
+    const cw = h.renderer.cellWidth;
+    h.apply(snapshot(0, ['', '', '', '']));
+    ta.focus();
+    h.apply(prompt(9));
+    h.renderer.render();
+    commitOnly(ta, '😀'); // emoji: width depends on the VT
+    expect(ta.style.left).toBe(`${9 * cw}px`);
+    commitOnly(ta, 'e\u0301'); // a combining mark
+    expect(ta.style.left).toBe(`${9 * cw}px`);
+    h.apply(prompt(COLS - 2));
+    h.renderer.render();
+    commitOnly(ta, '한'); // ends on the last column: wrap-pending, not col + 2
+    expect(ta.style.left).toBe(`${(COLS - 2) * cw}px`);
+  });
+
+  it('in-page preedit (compositionstart right after the commit): the preedit is placed at the predicted caret', () => {
+    const { h, container } = mount();
+    const ta = container.querySelector('textarea')!;
+    const cw = h.renderer.cellWidth;
+    h.apply(snapshot(0, ['', '', '', '']));
+    ta.focus();
+    h.apply(prompt(9));
+    h.renderer.render();
+    comp(ta, 'compositionstart', '');
+    comp(ta, 'compositionupdate', '한');
+    comp(ta, 'compositionend', '한');
+    comp(ta, 'compositionstart', '');
+    comp(ta, 'compositionupdate', 'ㄱ');
+    const overlay = [...container.querySelectorAll('span')].find((e) => e.textContent === 'ㄱ')!;
+    expect(overlay.style.left).toBe(`${11 * cw}px`);
+    expect(ta.style.left).toBe(`${11 * cw}px`);
+    comp(ta, 'compositionend', 'ㄱ');
   });
 
   it('a burst moving the cursor every frame re-reports at most once per 50 ms, the last position included', async () => {

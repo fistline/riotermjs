@@ -170,6 +170,8 @@ export async function open(
         } finally {
           userTyping = false;
         }
+        // The caret goes where the echo will put the cursor (PreeditOverlay note).
+        preedit.expectEcho(data, renderer.cursorRect(), renderer.cellWidth, terminal.options.cols);
       },
       paste(data) {
         // A paste is bulk output we cannot predict; drop the current epoch.
@@ -179,7 +181,7 @@ export async function open(
     },
     {
       preedit(text) {
-        preedit.place(renderer.cursorRect());
+        preedit.place(preedit.caret(renderer.cursorRect()));
         preedit.show(text);
       },
     },
@@ -187,6 +189,7 @@ export async function open(
   disposers.push(() => input.dispose());
   // Keep the textarea on the cursor between compositions (PreeditOverlay.follow).
   preedit.composing = () => input.composing;
+  preedit.cursor = () => renderer.cursorRect();
   const follow = renderer.onCursorMove(() => preedit.follow(renderer.cursorRect()));
   disposers.push(() => {
     follow.dispose();
