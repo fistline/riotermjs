@@ -557,7 +557,7 @@ describe('IME placement: the input textarea follows the cursor', () => {
     comp(ta, 'compositionend', text);
   };
 
-  it('WebKitGTK commit-only input: the commit's clear reports the caret where the echo will put the cursor, before the echo', async () => {
+  it('WebKitGTK commit-only input: the clear of the commit reports the caret where the echo will put the cursor, before the echo', async () => {
     const { h, container, sent } = mount();
     const ta = container.querySelector('textarea')!;
     const cw = h.renderer.cellWidth;
