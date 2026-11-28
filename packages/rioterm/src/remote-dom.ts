@@ -287,7 +287,11 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       textarea,
       {
         key(e) {
-          if (e.type !== 'keydown' || MODIFIER_KEYS.has(e.key)) return false;
+          if (e.type !== 'keydown') return false;
+          // Option as Meta also covers the layout's dead keys (Option+e/u/i/n/` on US):
+          // the key is the letter, not the start of an accent composition.
+          const deadAsMeta = e.key === 'Dead' && e.altKey && !e.ctrlKey && !!options.macOptionIsMeta && isMac() && !!baseKey(e);
+          if (MODIFIER_KEYS.has(e.key) && !deadAsMeta) return false;
           if (options.customKeyHandler && options.customKeyHandler(e) === false) return false;
           if (isCopyShortcut(e) && copy()) return true;
           // Browser shortcuts (cmd+v arrives as a paste event).
@@ -612,14 +616,26 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   // ---- sizing: owner fits the grid, observer scales the shared grid
 
   let lastScale = -1;
-  /** The parent's content box: its client size less its padding (a host pads the view with CSS). */
-  const contentBox = () => {
+  /**
+   * The parent's padding (a host pads the view with CSS): read when the box changes
+   * (ResizeObserver — a padding change resizes the content box — and font/option
+   * changes), not on every frame an observer re-scales.
+   */
+  let pad = { x: 0, y: 0 };
+  const readPadding = () => {
     const cs = typeof getComputedStyle === 'function' ? getComputedStyle(parent) : undefined;
     const px = (v: string | undefined) => parseFloat(v ?? '') || 0;
-    return {
-      width: Math.max(0, parent.clientWidth - px(cs?.paddingLeft) - px(cs?.paddingRight)),
-      height: Math.max(0, parent.clientHeight - px(cs?.paddingTop) - px(cs?.paddingBottom)),
-    };
+    pad = { x: px(cs?.paddingLeft) + px(cs?.paddingRight), y: px(cs?.paddingTop) + px(cs?.paddingBottom) };
+  };
+  readPadding();
+  /** The parent's content box: its client size less its padding. */
+  const contentBox = () => ({
+    width: Math.max(0, parent.clientWidth - pad.x),
+    height: Math.max(0, parent.clientHeight - pad.y),
+  });
+  const refit = () => {
+    readPadding();
+    fitBox();
   };
   const fitBox = () => {
     const box = contentBox();
@@ -638,7 +654,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     // The box takes the scaled size so overlays (scrollbar) line up.
     Object.assign(container.style, { width: `${w * scale}px`, height: `${h * scale}px` });
   };
-  const observer = new ResizeObserver(fitBox);
+  const observer = new ResizeObserver(refit);
   observer.observe(parent);
   const updateSub = screen.onUpdate(() => {
     if (!owner) fitBox();
@@ -709,7 +725,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       renderer.setFont(font);
       preedit?.setStyle({ font: renderer.fontCss, lineHeight: renderer.cellHeight });
       lastScale = -1;
-      fitBox();
+      refit();
     },
     setOptions(next) {
       const defined = Object.fromEntries(Object.entries(next).filter(([, v]) => v !== undefined)) as RemoteLiveOptions;
@@ -725,7 +741,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
         // The cell changed size: re-fit (owner) or re-scale (observer), as setFont does.
         preedit?.setStyle({ font: renderer.fontCss, lineHeight: renderer.cellHeight });
         lastScale = -1;
-        fitBox();
+        refit();
       }
       if (view.linkModifier !== undefined && lastPointer) updateHover(lastPointer, lastMods);
     },

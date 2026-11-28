@@ -224,6 +224,19 @@ describe('macOS Option key', () => {
     expect(sent.at(-1)).toMatchObject({ type: 'key', key: 'ArrowLeft', mods: { alt: true } });
   });
 
+  it('Option as Meta covers dead keys (Option+e is alt+e, not an accent); without it a dead key stays the browser’s', () => {
+    platform('MacIntel');
+    const { h, sent, key } = mount();
+    h.apply(snapshot(['', '', '', '']));
+    key('Dead', { code: 'KeyE', altKey: true });
+    expect(sent).toEqual([]);
+    h.setOptions({ macOptionIsMeta: true });
+    key('Dead', { code: 'KeyE', altKey: true });
+    expect(sent.at(-1)).toMatchObject({ type: 'key', key: 'e', mods: { alt: true } });
+    key('Dead', { code: 'IntlRo', altKey: true }); // no base character: left alone
+    expect(sent).toHaveLength(1);
+  });
+
   it('elsewhere Alt is always Meta (the option does not apply)', () => {
     platform('Linux x86_64');
     const { h, sent, key } = mount({ macOptionIsMeta: false });
@@ -318,6 +331,18 @@ describe('a padded parent', () => {
     Object.defineProperty(parent, 'clientWidth', { value: 9 * 12 + 18, configurable: true });
     Object.defineProperty(parent, 'clientHeight', { value: h.renderer.cellHeight * 5 + 15, configurable: true });
     h.setFont({ fontSize: 14 }); // re-fit now (ResizeObserver does not fire in happy-dom)
+    expect(resizes.at(-1)).toEqual([12, 5]);
+  });
+
+  it('a padding change is read on the next box change (ResizeObserver / font), not cached from mount', () => {
+    const resizes: Array<[number, number]> = [];
+    const { h, parent } = mount({ onResize: (c, r) => resizes.push([c, r]) });
+    Object.defineProperty(parent, 'clientWidth', { value: 9 * 12 + 18, configurable: true });
+    Object.defineProperty(parent, 'clientHeight', { value: h.renderer.cellHeight * 5 + 15, configurable: true });
+    h.setFont({ fontSize: 14 });
+    expect(resizes.at(-1)).toEqual([14, 5]); // no padding: 126 / 9
+    parent.style.padding = '10px 9px 5px 9px';
+    h.setFont({ fontSize: 14 });
     expect(resizes.at(-1)).toEqual([12, 5]);
   });
 });
