@@ -212,6 +212,51 @@ describe('attachInput — composition', () => {
     expect(h.log).toEqual(['text:한']);
   });
 
+  // Cases carried over from moum-ops' xterm-era IME matrix
+  // (src/lib/utils/terminal-common/__tests__/ime-handler.test.ts) that had no
+  // exact counterpart here.
+
+  it('WKWebView inverted order with per-jamo IME keydowns commits only the syllable', async () => {
+    const h = mount();
+    await h.play([
+      { t: 'keydown', key: 'Unidentified', keyCode: 229 },
+      { t: 'input', d: 'ㅎ', inputType: 'insertText' },
+      { t: 'start' },
+      { t: 'update', d: 'ㅎ' },
+      { t: 'keydown', key: 'ㅏ', keyCode: 229 },
+      { t: 'update', d: '하' },
+      { t: 'keydown', key: 'ㄴ', keyCode: 229 },
+      { t: 'update', d: '한' },
+      { t: 'end', d: '한' },
+    ]);
+    expect(h.log).toEqual(['text:한']);
+  });
+
+  it('Sogou pinyin preedit never leaks: only the chosen character is sent', async () => {
+    const h = mount();
+    await h.play([
+      { t: 'start' },
+      { t: 'update', d: 'zhong' },
+      { t: 'update', d: '中' },
+      { t: 'input', d: '中', inputType: 'insertText' },
+      { t: 'wait', ms: 150 },
+    ]);
+    expect(h.log).toEqual(['text:中']);
+  });
+
+  it('Doubao-style keyCode 229 for plain latin letters still types (no composition)', async () => {
+    const h = mount();
+    await h.play([
+      { t: 'keydown', key: 'a', keyCode: 229 },
+      { t: 'input', d: 'a', inputType: 'insertText' },
+      { t: 'keyup', key: 'a', keyCode: 229 },
+      { t: 'keydown', key: 'b', keyCode: 229 },
+      { t: 'input', d: 'b', inputType: 'insertText' },
+      { t: 'wait', ms: 150 },
+    ]);
+    expect(h.log).toEqual(['text:a', 'text:b']);
+  });
+
   it('routes paste and focus', async () => {
     const h = mount();
     const paste = new Event('paste', { cancelable: true }) as ClipboardEvent;
