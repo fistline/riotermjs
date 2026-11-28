@@ -243,7 +243,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
           if ([...e.key].length === 1 && !e.ctrlKey && !e.altKey) {
             send({ type: 'text', data: e.key });
           } else {
-            send({ type: 'key', key: e.key, code: e.code, mods: modsOf(e), action: 'press' });
+            send({ type: 'key', key: e.key, code: e.code, mods: modsOf(e), action: e.repeat ? 'repeat' : 'press' });
           }
           afterInput();
           return true;

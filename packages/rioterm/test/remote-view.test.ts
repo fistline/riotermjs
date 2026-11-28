@@ -468,6 +468,16 @@ describe('input events a view sends', () => {
     ]);
   });
 
+  it('a held key auto-repeats as action repeat; the first press stays press', () => {
+    const { h, container, sent } = mount();
+    h.apply(snapshot(0, ['', '', '', '']));
+    const ta = container.querySelector('textarea')!;
+    key(ta, 'ArrowLeft');
+    key(ta, 'ArrowLeft', { repeat: true });
+    key(ta, 'ArrowLeft', { repeat: true });
+    expect(sent.map((e) => (e.type === 'key' ? e.action : e.type))).toEqual(['press', 'repeat', 'repeat']);
+  });
+
   it('IME keys never reach customKeyHandler or the VT; composing is visible to the host', () => {
     const seen: string[] = [];
     const { h, container, sent } = mount({ customKeyHandler: (e) => (seen.push(e.key), true) });
