@@ -14,19 +14,47 @@ import {
   WIDE_WIDE,
   CELL_HAS_CLUSTER,
   type RenderSource,
+  type RowDecoration,
   type Snapshot,
 } from './cells.js';
+import { GlyphAtlas, type GlyphAtlasStats } from './glyph-atlas.js';
 import type { Overlay, PredictionEngine } from './predict.js';
-import { ColorResolver, defaultTheme, type Theme } from './theme.js';
+import { ColorResolver, defaultTheme, themeExtra, type Theme } from './theme.js';
+
+export type CursorStyle = 'block' | 'bar' | 'underline';
 
 export interface CanvasRendererOptions {
   fontFamily?: string;
   fontSize?: number;
   lineHeight?: number;
   theme?: Theme;
-  cursorStyle?: 'block' | 'bar' | 'underline';
-  /** Blink the cursor locally (no terminal traffic). Default false. */
+  cursorStyle?: CursorStyle;
+  /** Cursor while the view does not have focus. Default 'outline'. */
+  cursorInactiveStyle?: CursorStyle | 'outline' | 'none';
+  /** Blink the cursor locally (no terminal traffic), only while focused. Default false. */
   cursorBlink?: boolean;
+  /**
+   * How glyphs reach the canvas.
+   *  - 'runs' (default): consecutive primary-font glyphs of one style are
+   *    one fillText (advance snapped to the cell with letterSpacing; which
+   *    code points qualify is measured once and cached); wide, cluster and
+   *    fallback-font glyphs are one fillText each.
+   *  - 'runs-atlas': runs, and the other glyphs copied from a per-font/dpr
+   *    glyph atlas.
+   *  - 'atlas': every glyph copied from the atlas.
+   *  - 'off': one fillText per cell.
+   * Measured (120x40 full redraw, interleaved A/B): 'runs' is fastest on
+   * WebKit (Playwright WebKit DPR 2, WebKitGTK) and as fast as any on
+   * Chromium; atlas copies (drawImage from a canvas) are the slowest WebKit
+   * path, so the atlas is opt-in.
+   */
+  glyphCache?: 'runs' | 'runs-atlas' | 'atlas' | 'off';
+  /**
+   * Rows per canvas band (0 = one canvas). WebKit re-uploads a whole
+   * canvas when any pixel of it changes; bands keep a one-row update to
+   * one band. Default 10.
+   */
+  bandRows?: number;
   /** Called after each painted frame (rows repainted, time spent). */
   onPaint?: (info: PaintInfo) => void;
 }
@@ -38,39 +66,72 @@ export interface PaintInfo {
   ms: number;
 }
 
+/**
+ * Hovered link run. `endLine` (default `line`) lets a URL that wraps
+ * across rows underline every row it covers; columns are inclusive.
+ */
+export interface HoverRange {
+  line: number;
+  startCol: number;
+  endCol: number;
+  endLine?: number;
+}
+
 const BLINK_MS = 530;
 
+type ResolvedOptions = Required<Omit<CanvasRendererOptions, 'onPaint'>> & Pick<CanvasRendererOptions, 'onPaint'>;
+
+interface Band {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  /** First grid row of the band. */
+  row: number;
+  rows: number;
+}
+
 export class CanvasRenderer {
-  readonly canvas: HTMLCanvasElement;
+  /** Holds the band canvases; the mount point (see DOMRenderer.element). */
+  readonly element: HTMLElement;
   cellWidth = 0;
   cellHeight = 0;
+  private bands: Band[] = [];
 
-  /** Common mount point across renderers (see DOMRenderer.element). */
-  get element(): HTMLElement {
-    return this.canvas;
+  /** The first band's canvas (the only one when bandRows is 0). */
+  get canvas(): HTMLCanvasElement {
+    return this.bands[0].canvas;
+  }
+
+  /** Every band canvas, top to bottom. */
+  get canvases(): HTMLCanvasElement[] {
+    return this.bands.map((b) => b.canvas);
   }
 
   private term: RenderSource;
   private ctx: CanvasRenderingContext2D;
   private colors: ColorResolver;
-  private opts: Required<Omit<CanvasRendererOptions, 'onPaint'>> & Pick<CanvasRendererOptions, 'onPaint'>;
+  private extra: ReturnType<typeof themeExtra>;
+  private opts: ResolvedOptions;
   private dpr: number;
   private baseline = 0;
+  private atlas: GlyphAtlas | null = null;
   /** Repaint every row on the next frame (resize, dpr/font change, overlay). */
   private fullRepaint = true;
-  private prevCursor: { line: number; col: number; shown: boolean } | null = null;
+  private prevCursor: { line: number; col: number; shown: boolean; focused: boolean } | null = null;
   private prevSelRows: [number, number] | null = null;
   private prevSelKey = '';
   private hoverDirty = false;
-  private prevHoverLine = -1;
+  private prevHoverRows: [number, number] | null = null;
   private hadOverlay = false;
   private blinkOn = true;
   private blinkTimer: ReturnType<typeof setInterval> | undefined;
+  /** Unknown focus counts as focused; mounts report blur/focus. */
+  private focused = true;
+  private paused = false;
   private dprQuery: MediaQueryList | undefined;
   private onDprChange = () => this.remeasure();
   private raf = 0;
   private sub: { dispose(): void };
-  private hoverLink: { line: number; startCol: number; endCol: number } | null = null;
+  private hoverLink: HoverRange | null = null;
 
   /** Optional predictive-echo overlay (mosh-style); set by open(). */
   predictions: PredictionEngine | null = null;
@@ -85,25 +146,26 @@ export class CanvasRenderer {
       lineHeight: options.lineHeight ?? 1.3,
       theme: options.theme ?? defaultTheme,
       cursorStyle: options.cursorStyle ?? 'block',
+      cursorInactiveStyle: options.cursorInactiveStyle ?? 'outline',
       cursorBlink: options.cursorBlink ?? false,
+      glyphCache: options.glyphCache ?? 'runs',
+      bandRows: Math.max(0, Math.floor(options.bandRows ?? 10)),
       onPaint: options.onPaint,
     };
     this.colors = new ColorResolver(this.opts.theme);
+    this.extra = themeExtra(this.opts.theme);
     this.dpr = globalThis.devicePixelRatio || 1;
 
-    this.canvas = document.createElement('canvas');
-    this.ctx = this.canvas.getContext('2d', { alpha: false })!;
+    this.element = document.createElement('div');
+    Object.assign(this.element.style, { position: 'relative', lineHeight: '0' });
+    this.addBand();
+    this.ctx = this.bands[0].ctx;
 
     this.measure();
     term.setCellSize(this.cellWidth, this.cellHeight);
     this.resizeCanvas();
     this.watchDpr();
-    if (this.opts.cursorBlink) {
-      this.blinkTimer = setInterval(() => {
-        this.blinkOn = !this.blinkOn;
-        this.schedule();
-      }, BLINK_MS);
-    }
+    this.syncBlink();
     this.sub = term.onUpdate(() => this.schedule());
     this.schedule();
   }
@@ -118,6 +180,70 @@ export class CanvasRenderer {
     this.baseline = Math.round(
       (this.cellHeight + metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2,
     );
+    this.resetAtlas();
+  }
+
+  /** The atlas is valid for one font, dpr and cell size; drop it when any changes. */
+  private resetAtlas(): void {
+    this.atlas?.clear();
+    this.atlas = null;
+    this.runSafe.clear();
+    this.letterSpacing = this.measureLetterSpacing();
+    if (this.opts.glyphCache === 'off' || this.opts.glyphCache === 'runs') return;
+    const dpr = this.dpr;
+    this.atlas = new GlyphAtlas({
+      cellWidth: Math.round(this.cellWidth * dpr),
+      cellHeight: Math.round(this.cellHeight * dpr),
+      baseline: Math.round(this.baseline * dpr),
+      font: (flags) => this.font(flags, this.opts.fontSize * dpr),
+    });
+  }
+
+  /** Code point (+ style bits) -> may join a fillText run. Per font/dpr. */
+  private runSafe = new Map<number, boolean>();
+  /** CSS letter-spacing that snaps the primary advance to the cell; null = runs off. */
+  private letterSpacing: string | null = null;
+  private primaryAdvance = 0;
+
+  private measureLetterSpacing(): string | null {
+    if (this.opts.glyphCache !== 'runs' && this.opts.glyphCache !== 'runs-atlas') return null;
+    const ctx = this.ctx;
+    ctx.font = this.font();
+    this.primaryAdvance = ctx.measureText('W').width;
+    const gap = this.cellWidth - this.primaryAdvance;
+    if (Math.abs(gap) < 0.001) return '0px';
+    // Without canvas letterSpacing a run would drift off the grid.
+    return 'letterSpacing' in ctx ? `${gap}px` : null;
+  }
+
+  /**
+   * A glyph may join a run when the font draws it at the primary advance
+   * (its own face, not a fallback). Measured once per code point and style;
+   * the cell width itself always comes from the VT.
+   */
+  private canRun(codepoint: number, flags: number): boolean {
+    if (codepoint > 0xffff) return false;
+    const key = codepoint + (flags & STYLE_BOLD ? 0x10000 : 0) + (flags & STYLE_ITALIC ? 0x20000 : 0);
+    let ok = this.runSafe.get(key);
+    if (ok === undefined) {
+      const ctx = this.ctx;
+      const prevFont = ctx.font;
+      // Measure the bare advance: the run's letterSpacing may be applied.
+      const prevSpacing = ctx.letterSpacing;
+      ctx.letterSpacing = '0px';
+      ctx.font = this.font(flags);
+      const w = ctx.measureText(String.fromCodePoint(codepoint)).width;
+      ctx.font = prevFont;
+      ctx.letterSpacing = prevSpacing;
+      ok = Math.abs(w - this.primaryAdvance) < 0.01;
+      this.runSafe.set(key, ok);
+    }
+    return ok;
+  }
+
+  /** Glyph cache counters (null when the atlas is off). */
+  atlasStats(): GlyphAtlasStats | null {
+    return this.atlas ? { ...this.atlas.stats } : null;
   }
 
   /** Moving to a monitor with another devicePixelRatio: re-measure and repaint. */
@@ -136,6 +262,73 @@ export class CanvasRenderer {
     this.schedule();
   }
 
+  /** Colours resolved by the host (semantic tokens -> CSS colours). Repaints everything. */
+  setTheme(theme: Theme): void {
+    this.opts.theme = theme;
+    this.colors = new ColorResolver(theme);
+    this.extra = themeExtra(theme);
+    this.resetAtlas();
+    this.fullRepaint = true;
+    this.schedule();
+  }
+
+  get theme(): Theme {
+    return this.opts.theme;
+  }
+
+  /** Change the font. Cell size is re-measured; the caller re-fits the grid. */
+  setFont(font: { fontFamily?: string; fontSize?: number; lineHeight?: number }): void {
+    if (font.fontFamily !== undefined) this.opts.fontFamily = font.fontFamily;
+    if (font.fontSize !== undefined) this.opts.fontSize = font.fontSize;
+    if (font.lineHeight !== undefined) this.opts.lineHeight = font.lineHeight;
+    this.remeasure();
+  }
+
+  /** Focus decides the cursor style (active vs inactive) and blinking. */
+  setFocused(focused: boolean): void {
+    if (focused === this.focused) return;
+    this.focused = focused;
+    this.blinkOn = true;
+    this.syncBlink();
+    this.schedule();
+  }
+
+  private syncBlink(): void {
+    const want = this.opts.cursorBlink && this.focused && !this.paused;
+    if (want && !this.blinkTimer) {
+      this.blinkTimer = setInterval(() => {
+        this.blinkOn = !this.blinkOn;
+        this.schedule();
+      }, BLINK_MS);
+    } else if (!want && this.blinkTimer) {
+      clearInterval(this.blinkTimer);
+      this.blinkTimer = undefined;
+      this.blinkOn = true;
+    }
+  }
+
+  /** Stop painting (hidden tab, minimised window). No rAF, no blink timer. */
+  pause(): void {
+    if (this.paused) return;
+    this.paused = true;
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    this.syncBlink();
+  }
+
+  /** Paint again; the first frame repaints every row. */
+  resume(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    this.fullRepaint = true;
+    this.syncBlink();
+    this.schedule();
+  }
+
+  get isPaused(): boolean {
+    return this.paused;
+  }
+
   /** Cursor cell in CSS px relative to the canvas (IME preedit/candidate placement). */
   cursorRect(): { x: number; y: number; width: number; height: number } {
     const snap = this.lastSnap;
@@ -152,21 +345,52 @@ export class CanvasRenderer {
   }
 
   /** All layout runs in CSS px; the context transform carries the dpr. */
-  private font(flags = 0): string {
+  private font(flags = 0, size = this.opts.fontSize): string {
     const italic = flags & STYLE_ITALIC ? 'italic ' : '';
     const bold = flags & STYLE_BOLD ? 'bold ' : '';
-    return `${italic}${bold}${this.opts.fontSize}px ${this.opts.fontFamily}`;
+    return `${italic}${bold}${size}px ${this.opts.fontFamily}`;
   }
 
+  private addBand(): Band {
+    const canvas = document.createElement('canvas');
+    canvas.style.display = 'block';
+    const band: Band = { canvas, ctx: canvas.getContext('2d', { alpha: false })!, row: 0, rows: 0 };
+    this.bands.push(band);
+    this.element.appendChild(canvas);
+    return band;
+  }
+
+  /**
+   * Size the bands for the grid. Each band's transform is shifted up by
+   * its first row, so drawing code uses grid coordinates in any band.
+   */
   private resizeCanvas(): void {
     const { cols, rows } = this.term.options;
-    this.canvas.width = Math.round(cols * this.cellWidth * this.dpr);
-    this.canvas.height = Math.round(rows * this.cellHeight * this.dpr);
-    this.canvas.style.width = `${cols * this.cellWidth}px`;
-    this.canvas.style.height = `${rows * this.cellHeight}px`;
-    // Setting width/height resets the context state.
-    this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    const per = this.opts.bandRows > 0 ? this.opts.bandRows : rows;
+    const count = Math.max(1, Math.ceil(rows / per));
+    while (this.bands.length < count) this.addBand();
+    while (this.bands.length > count) this.bands.pop()!.canvas.remove();
+    this.bands.forEach((band, i) => {
+      band.row = i * per;
+      band.rows = Math.min(per, rows - band.row);
+      band.canvas.width = Math.round(cols * this.cellWidth * this.dpr);
+      band.canvas.height = Math.round(band.rows * this.cellHeight * this.dpr);
+      band.canvas.style.width = `${cols * this.cellWidth}px`;
+      band.canvas.style.height = `${band.rows * this.cellHeight}px`;
+      // Setting width/height resets the context state.
+      band.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, -band.row * this.cellHeight * this.dpr);
+      band.ctx.imageSmoothingEnabled = false;
+      band.ctx.textBaseline = 'alphabetic';
+    });
+    this.element.style.width = `${cols * this.cellWidth}px`;
+    this.element.style.height = `${rows * this.cellHeight}px`;
+    this.ctx = this.bands[0].ctx;
     this.fullRepaint = true;
+  }
+
+  private bandOf(row: number): Band {
+    const per = this.opts.bandRows > 0 ? this.opts.bandRows : Number.MAX_SAFE_INTEGER;
+    return this.bands[Math.min(this.bands.length - 1, Math.floor(row / per))];
   }
 
   /** Resize the grid to fill `width` x `height` CSS pixels. */
@@ -183,40 +407,50 @@ export class CanvasRenderer {
   }
 
   schedule(): void {
-    if (this.raf) return;
+    if (this.raf || this.paused) return;
     this.raf = requestAnimationFrame(() => {
       this.raf = 0;
       this.render();
     });
   }
 
-  /** Underline the hovered OSC 8 link run (null clears it). */
-  setHoverLink(link: { line: number; startCol: number; endCol: number } | null): void {
+  /** Repaint every row on the next frame (decorations changed outside the source). */
+  invalidate(): void {
+    this.fullRepaint = true;
+    this.schedule();
+  }
+
+  /** Underline the hovered link run (null clears it). */
+  setHoverLink(link: HoverRange | null): void {
+    const a = this.hoverLink;
     const same =
-      link === this.hoverLink ||
+      link === a ||
       (link !== null &&
-        this.hoverLink !== null &&
-        link.line === this.hoverLink.line &&
-        link.startCol === this.hoverLink.startCol &&
-        link.endCol === this.hoverLink.endCol);
+        a !== null &&
+        link.line === a.line &&
+        link.startCol === a.startCol &&
+        link.endCol === a.endCol &&
+        (link.endLine ?? link.line) === (a.endLine ?? a.line));
     if (same) return;
     this.hoverLink = link;
     this.hoverDirty = true;
     this.schedule();
   }
 
+  /**
+   * Cell under a client point. The canvas may be CSS-scaled (observer
+   * views fit a shared grid into a smaller box), so the scale comes from
+   * the rendered box against the unscaled grid size.
+   */
   cellAt(clientX: number, clientY: number): { col: number; row: number; sideRight: boolean } {
-    const rect = this.canvas.getBoundingClientRect();
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
-    const col = Math.min(
-      Math.max(0, Math.floor(x / this.cellWidth)),
-      this.term.options.cols - 1,
-    );
-    const row = Math.min(
-      Math.max(0, Math.floor(y / this.cellHeight)),
-      this.term.options.rows - 1,
-    );
+    const rect = this.element.getBoundingClientRect();
+    const { cols, rows } = this.term.options;
+    const sx = rect.width > 0 ? rect.width / (cols * this.cellWidth) : 1;
+    const sy = rect.height > 0 ? rect.height / (rows * this.cellHeight) : 1;
+    const x = (clientX - rect.left) / sx;
+    const y = (clientY - rect.top) / sy;
+    const col = Math.min(Math.max(0, Math.floor(x / this.cellWidth)), cols - 1);
+    const row = Math.min(Math.max(0, Math.floor(y / this.cellHeight)), rows - 1);
     const sideRight = x - col * this.cellWidth > this.cellWidth / 2;
     return { col, row, sideRight };
   }
@@ -225,16 +459,15 @@ export class CanvasRenderer {
     const t0 = performance.now();
     const snap = this.term.snapshot();
     this.lastSnap = snap;
+    const last = this.bands[this.bands.length - 1];
     if (
       this.canvas.width !== Math.round(snap.cols * this.cellWidth * this.dpr) ||
-      this.canvas.height !== Math.round(snap.rows * this.cellHeight * this.dpr)
+      last.row + last.rows !== snap.rows
     ) {
       this.resizeCanvas();
     }
-    const ctx = this.ctx;
     const cw = this.cellWidth;
     const ch = this.cellHeight;
-    ctx.textBaseline = 'alphabetic';
 
     // Predictive echo owns the cursor while it has unconfirmed guesses: the
     // authoritative cursor still sits behind them (the server has not echoed
@@ -254,17 +487,23 @@ export class CanvasRenderer {
     const full = this.fullRepaint || hasOverlay || this.hadOverlay;
     this.hadOverlay = hasOverlay;
 
+    const inView = snap.cursorInView ?? snap.displayOffset === 0;
     const shown =
-      snap.cursorVisible && snap.displayOffset === 0 && (!this.opts.cursorBlink || this.blinkOn);
+      snap.cursorVisible && inView && (!this.opts.cursorBlink || !this.focused || this.blinkOn);
     const prev = this.prevCursor;
     const cursorMoved =
-      !prev || prev.line !== snap.cursorLine || prev.col !== snap.cursorCol || prev.shown !== shown;
+      !prev ||
+      prev.line !== snap.cursorLine ||
+      prev.col !== snap.cursorCol ||
+      prev.shown !== shown ||
+      prev.focused !== this.focused;
     const sel: [number, number] | null = snap.selection
       ? [snap.selection.startLine, snap.selection.endLine]
       : null;
     const selKey = snap.selection ? JSON.stringify(snap.selection) : '';
     const selChanged = selKey !== this.prevSelKey;
-    const hoverLine = this.hoverLink?.line ?? -1;
+    const h = this.hoverLink;
+    const hoverRows: [number, number] | null = h ? [h.line, h.endLine ?? h.line] : null;
     const hoverDirty = this.hoverDirty;
     const touched = (rows: [number, number] | null, row: number) =>
       rows !== null && row >= rows[0] && row <= rows[1];
@@ -276,18 +515,18 @@ export class CanvasRenderer {
         snap.dirtyRows[row] ||
         (cursorMoved && (row === snap.cursorLine || row === prev?.line)) ||
         (selChanged && (touched(sel, row) || touched(this.prevSelRows, row))) ||
-        (hoverDirty && (row === hoverLine || row === this.prevHoverLine))
+        (hoverDirty && (touched(hoverRows, row) || touched(this.prevHoverRows, row)))
       ) {
         this.renderRow(snap, row, cw, ch, shown && !hasOverlay && row === snap.cursorLine);
         painted++;
       }
     }
     this.fullRepaint = false;
-    this.prevCursor = { line: snap.cursorLine, col: snap.cursorCol, shown };
+    this.prevCursor = { line: snap.cursorLine, col: snap.cursorCol, shown, focused: this.focused };
     this.prevSelRows = sel;
     this.prevSelKey = selKey;
     this.hoverDirty = false;
-    this.prevHoverLine = hoverLine;
+    this.prevHoverRows = hoverRows;
     // Moving the cursor restarts the blink in the visible phase.
     if (cursorMoved && this.opts.cursorBlink && prev && (prev.line !== snap.cursorLine || prev.col !== snap.cursorCol)) {
       this.blinkOn = true;
@@ -298,10 +537,10 @@ export class CanvasRenderer {
   }
 
   private renderPredictions(overlay: Overlay, cw: number, ch: number): void {
-    const ctx = this.ctx;
     const dim = this.predictions?.markStyle !== 'underline';
-    ctx.font = this.font();
     for (const cell of overlay.cells) {
+      const ctx = (this.ctx = this.bandOf(cell.row).ctx);
+      ctx.font = this.font();
       const x = cell.col * cw;
       const y = cell.row * ch;
       if (cell.erase) {
@@ -319,31 +558,44 @@ export class CanvasRenderer {
       }
     }
     if (overlay.cursor) {
+      const ctx = (this.ctx = this.bandOf(overlay.cursor.row).ctx);
       ctx.fillStyle = this.opts.theme.cursor;
       ctx.fillRect(overlay.cursor.col * cw, overlay.cursor.row * ch, 2, ch);
     }
   }
 
-  private inSelection(snap: Snapshot, row: number, col: number): boolean {
+  /** Selected column span of a row, or null. */
+  private selectionSpan(snap: Snapshot, row: number): [number, number] | null {
     const sel = snap.selection;
-    if (!sel) return false;
-    if (row < sel.startLine || row > sel.endLine) return false;
-    if (sel.isBlock) return col >= sel.startCol && col <= sel.endCol;
-    if (row === sel.startLine && col < sel.startCol) return false;
-    if (row === sel.endLine && col > sel.endCol) return false;
-    return true;
+    if (!sel || row < sel.startLine || row > sel.endLine) return null;
+    if (sel.isBlock) return [sel.startCol, sel.endCol];
+    return [row === sel.startLine ? sel.startCol : 0, row === sel.endLine ? sel.endCol : snap.cols - 1];
+  }
+
+  private decoAt(decos: RowDecoration[] | undefined, col: number): RowDecoration | undefined {
+    if (!decos) return undefined;
+    for (const d of decos) if (col >= d.start && col <= d.end) return d;
+    return undefined;
   }
 
   private renderRow(snap: Snapshot, row: number, cw: number, ch: number, cursor: boolean): void {
+    this.ctx = this.bandOf(row).ctx;
     const ctx = this.ctx;
     const y = row * ch;
     const base = row * snap.cols * CELL_WORDS;
-    // Rows repaint independently, so a tall glyph (emoji, accents) must not
-    // leave ink in a neighbouring row that will not be repainted.
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(0, y, snap.cols * cw, ch);
-    ctx.clip();
+    const theme = this.opts.theme;
+    const span = this.selectionSpan(snap, row);
+    const decos = this.term.decorations?.(row);
+    // Rows repaint independently, so a tall glyph (emoji, accents) must
+    // not leave ink in a neighbouring row. Atlas slots are cell-sized and
+    // cannot bleed; text drawn with fillText can.
+    const clip = this.opts.glyphCache !== 'atlas';
+    if (clip) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, y, snap.cols * cw, ch);
+      ctx.clip();
+    }
 
     // Background pass, merging equal-color runs.
     let runStart = 0;
@@ -357,12 +609,10 @@ export class CanvasRenderer {
     for (let col = 0; col < snap.cols; col++) {
       const flags = snap.cells[base + col * CELL_WORDS + 3];
       const inverse = (flags & STYLE_INVERSE) !== 0;
-      const selected = this.inSelection(snap, row, col);
-      let bg = this.colors.resolve(
-        snap.cells[base + col * CELL_WORDS + (inverse ? 1 : 2)],
-        inverse,
-      );
-      if (selected) bg = this.opts.theme.selectionBackground;
+      let bg = this.colors.resolve(snap.cells[base + col * CELL_WORDS + (inverse ? 1 : 2)], inverse);
+      const deco = decos && this.decoAt(decos, col);
+      if (deco) bg = deco.active ? this.extra.searchActiveBackground : this.extra.searchMatchBackground;
+      if (span && col >= span[0] && col <= span[1]) bg = theme.selectionBackground;
       if (bg !== runColor) {
         flushBg(col);
         runStart = col;
@@ -371,86 +621,200 @@ export class CanvasRenderer {
     }
     flushBg(snap.cols);
 
-    // Glyph pass.
-    let currentFont = '';
+    this.drawGlyphs(snap, row, base, cw, ch, span, decos);
+
+    // Lines (underline, strike) in the cell's foreground.
     for (let col = 0; col < snap.cols; col++) {
       const idx = base + col * CELL_WORDS;
-      const word = snap.cells[idx];
-      const wide = (word >>> 21) & 0b11;
-      if (wide === WIDE_SPACER) continue;
-      const codepoint = word & 0x1fffff;
-      if (codepoint === 0 || codepoint === 32) continue;
       const flags = snap.cells[idx + 3];
-      if (flags & STYLE_HIDDEN) continue;
-
+      if (!(flags & (STYLE_ANY_UNDERLINE | STYLE_STRIKEOUT)) || flags & STYLE_HIDDEN) continue;
+      const wide = (snap.cells[idx] >>> 21) & 0b11;
+      if (wide === WIDE_SPACER) continue;
       const inverse = (flags & STYLE_INVERSE) !== 0;
-      const selected = this.inSelection(snap, row, col);
-      let fg = this.colors.resolve(snap.cells[idx + (inverse ? 2 : 1)], !inverse);
-      if (selected) fg = this.opts.theme.selectionForeground;
+      ctx.fillStyle = this.colors.resolve(snap.cells[idx + (inverse ? 2 : 1)], !inverse);
+      const w = cw * (wide === WIDE_WIDE ? 2 : 1);
+      if (flags & STYLE_ANY_UNDERLINE) ctx.fillRect(col * cw, y + ch - 2, w, 1);
+      if (flags & STYLE_STRIKEOUT) ctx.fillRect(col * cw, y + Math.round(ch / 2), w, 1);
+    }
+    const hover = this.hoverSpan(row, snap.cols);
+    if (hover) {
+      ctx.fillStyle = theme.foreground;
+      ctx.fillRect(hover[0] * cw, y + ch - 2, (hover[1] - hover[0] + 1) * cw, 1);
+    }
+    if (cursor) this.renderCursor(snap, cw, ch);
+    if (clip) ctx.restore();
+  }
 
+  /**
+   * Glyph pass of one row. Runs: consecutive run-safe cells with the same
+   * colour, face and alpha become one fillText (spaces ride along). The
+   * rest (wide, cluster, fallback face) go one by one, from the atlas when
+   * it is on.
+   */
+  private drawGlyphs(
+    snap: Snapshot,
+    row: number,
+    base: number,
+    cw: number,
+    ch: number,
+    span: [number, number] | null,
+    decos: RowDecoration[] | undefined,
+  ): void {
+    const ctx = this.ctx;
+    const theme = this.opts.theme;
+    const atlas = this.atlas;
+    const runs = this.letterSpacing !== null;
+    const y = row * ch;
+    const ty = y + this.baseline;
+    let currentFont = '';
+    let alpha = 1;
+    let fillStyle = '';
+    // Open run state.
+    let runText = '';
+    let runCol = 0;
+    let runFg = '';
+    let runFace = -1;
+    let runAlpha = 1;
+    let runEndLen = 0; // runText length up to its last non-space glyph
+    const setFace = (flags: number) => {
       const font = this.font(flags);
       if (font !== currentFont) {
         ctx.font = font;
         currentFont = font;
       }
-      ctx.fillStyle = fg;
-      ctx.globalAlpha = flags & STYLE_DIM ? 0.6 : 1;
+    };
+    const setAlpha = (a: number) => {
+      if (a !== alpha) {
+        ctx.globalAlpha = a;
+        alpha = a;
+      }
+    };
+    const flush = () => {
+      if (runEndLen > 0) {
+        setFace(runFace);
+        setAlpha(runAlpha);
+        if (fillStyle !== runFg) ctx.fillStyle = fillStyle = runFg;
+        ctx.fillText(runText.slice(0, runEndLen), runCol * cw, ty);
+      }
+      runText = '';
+      runEndLen = 0;
+    };
+    if (runs) ctx.letterSpacing = this.letterSpacing!;
+    for (let col = 0; col < snap.cols; col++) {
+      const idx = base + col * CELL_WORDS;
+      const word = snap.cells[idx];
+      const wide = (word >>> 21) & 0b11;
+      if (wide === WIDE_SPACER) {
+        if (runText) flush();
+        continue;
+      }
+      const codepoint = word & 0x1fffff;
+      const flags = snap.cells[idx + 3];
+      if (codepoint === 0 || codepoint === 32 || flags & STYLE_HIDDEN) {
+        // A blank keeps an open run going (it draws nothing either way).
+        if (runText) runText += ' ';
+        continue;
+      }
+      const inverse = (flags & STYLE_INVERSE) !== 0;
+      let fg = this.colors.resolve(snap.cells[idx + (inverse ? 2 : 1)], !inverse);
+      const deco = decos && this.decoAt(decos, col);
+      if (deco?.active) fg = this.extra.searchActiveForeground;
+      if (span && col >= span[0] && col <= span[1]) fg = theme.selectionForeground;
+      const isWide = wide === WIDE_WIDE;
+      const a = flags & STYLE_DIM ? 0.6 : 1;
+      const face = flags & (STYLE_BOLD | STYLE_ITALIC);
+      const clusterCell = (word & CELL_HAS_CLUSTER) !== 0;
+      if (runs && !isWide && !clusterCell && this.canRun(codepoint, flags)) {
+        if (runText && (fg !== runFg || face !== runFace || a !== runAlpha)) flush();
+        if (!runText) {
+          runCol = col;
+          runFg = fg;
+          runFace = face;
+          runAlpha = a;
+        }
+        runText += String.fromCodePoint(codepoint);
+        runEndLen = runText.length;
+        continue;
+      }
+      if (runText) flush();
       // A cluster cell's word holds only the base codepoint; draw the
       // full text (ZWJ emoji, decomposed accents) in its place.
-      const text =
-        word & CELL_HAS_CLUSTER
-          ? (this.term.clusterText(row, col) ?? String.fromCodePoint(codepoint))
-          : String.fromCodePoint(codepoint);
-      // maxWidth keeps a fallback-font glyph inside its cell(s).
-      ctx.fillText(text, col * cw, y + this.baseline, cw * (wide === WIDE_WIDE ? 2 : 1));
-      ctx.globalAlpha = 1;
+      const cluster = clusterCell ? this.term.clusterText(row, col) : undefined;
+      setAlpha(a);
+      if (atlas) {
+        const slot = cluster
+          ? atlas.cluster(cluster, flags, fg, isWide)
+          : atlas.glyph(codepoint, flags, fg, isWide);
+        // Slots are device pixels; at an integer dpr the copy is 1:1.
+        const dpr = this.dpr;
+        ctx.drawImage(slot.page, slot.sx, slot.sy, slot.sw, slot.sh, col * cw, y, slot.sw / dpr, slot.sh / dpr);
+      } else {
+        setFace(flags);
+        if (fillStyle !== fg) ctx.fillStyle = fillStyle = fg;
+        if (runs) ctx.letterSpacing = '0px';
+        // maxWidth keeps a fallback-font glyph inside its cell(s).
+        ctx.fillText(cluster ?? String.fromCodePoint(codepoint), col * cw, ty, cw * (isWide ? 2 : 1));
+        if (runs) ctx.letterSpacing = this.letterSpacing!;
+      }
+    }
+    if (runText) flush();
+    if (runs) ctx.letterSpacing = '0px';
+    if (alpha !== 1) ctx.globalAlpha = 1;
+  }
 
-      if (flags & STYLE_ANY_UNDERLINE) {
-        ctx.fillRect(col * cw, y + ch - 2, cw * (wide ? 2 : 1), 1);
-      }
-      if (flags & STYLE_STRIKEOUT) {
-        ctx.fillRect(col * cw, y + Math.round(ch / 2), cw * (wide ? 2 : 1), 1);
-      }
-    }
-    if (this.hoverLink && this.hoverLink.line === row) {
-      const { startCol, endCol } = this.hoverLink;
-      ctx.fillStyle = this.opts.theme.foreground;
-      ctx.fillRect(startCol * cw, y + ch - 2, (endCol - startCol + 1) * cw, 1);
-    }
-    if (cursor) this.renderCursor(snap, cw, ch);
-    ctx.restore();
+  private hoverSpan(row: number, cols: number): [number, number] | null {
+    const h = this.hoverLink;
+    if (!h) return null;
+    const endLine = h.endLine ?? h.line;
+    if (row < h.line || row > endLine) return null;
+    return [row === h.line ? h.startCol : 0, row === endLine ? h.endCol : cols - 1];
   }
 
   private renderCursor(snap: Snapshot, cw: number, ch: number): void {
     const ctx = this.ctx;
     const x = snap.cursorCol * cw;
     const y = snap.cursorLine * ch;
-    const idx0 = (snap.cursorLine * snap.cols + snap.cursorCol) * CELL_WORDS;
+    const idx = (snap.cursorLine * snap.cols + snap.cursorCol) * CELL_WORDS;
+    const word = snap.cells[idx];
     // A block or underline over a wide glyph covers both of its cells.
-    const cursorW = ((snap.cells[idx0] >>> 21) & 0b11) === WIDE_WIDE ? cw * 2 : cw;
+    const isWide = ((word >>> 21) & 0b11) === WIDE_WIDE;
+    const cursorW = isWide ? cw * 2 : cw;
+    const style = this.focused
+      ? (snap.cursorShape ?? this.opts.cursorStyle)
+      : this.opts.cursorInactiveStyle;
     ctx.fillStyle = this.opts.theme.cursor;
-    switch (snap.cursorShape ?? this.opts.cursorStyle) {
+    switch (style) {
+      case 'none':
+        return;
+      case 'outline':
+        ctx.strokeStyle = this.opts.theme.cursor;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 0.5, y + 0.5, cursorW - 1, ch - 1);
+        return;
       case 'bar':
         ctx.fillRect(x, y, 2, ch);
-        break;
+        return;
       case 'underline':
         ctx.fillRect(x, y + ch - 2, cursorW, 2);
-        break;
+        return;
       default: {
         ctx.fillRect(x, y, cursorW, ch);
-        // Repaint the glyph under the block in background color.
-        const idx = (snap.cursorLine * snap.cols + snap.cursorCol) * CELL_WORDS;
-        const word = snap.cells[idx];
+        // Repaint the glyph under the block in the accent colour.
         const codepoint = word & 0x1fffff;
-        if (codepoint > 32) {
-          ctx.font = this.font(snap.cells[idx + 3]);
-          ctx.fillStyle = this.opts.theme.background;
-          const text =
-            word & CELL_HAS_CLUSTER
-              ? (this.term.clusterText(snap.cursorLine, snap.cursorCol) ??
-                String.fromCodePoint(codepoint))
-              : String.fromCodePoint(codepoint);
-          ctx.fillText(text, x, y + this.baseline, cursorW);
+        if (codepoint <= 32 || ((word >>> 21) & 0b11) === WIDE_SPACER) return;
+        const flags = snap.cells[idx + 3];
+        const cluster = word & CELL_HAS_CLUSTER ? this.term.clusterText(snap.cursorLine, snap.cursorCol) : undefined;
+        const accent = this.extra.cursorAccent;
+        if (this.atlas) {
+          const slot = cluster
+            ? this.atlas.cluster(cluster, flags, accent, isWide)
+            : this.atlas.glyph(codepoint, flags, accent, isWide);
+          const dpr = this.dpr;
+          ctx.drawImage(slot.page, slot.sx, slot.sy, slot.sw, slot.sh, x, y, slot.sw / dpr, slot.sh / dpr);
+        } else {
+          ctx.font = this.font(flags);
+          ctx.fillStyle = accent;
+          ctx.fillText(cluster ?? String.fromCodePoint(codepoint), x, y + this.baseline, cursorW);
         }
       }
     }
@@ -461,6 +825,7 @@ export class CanvasRenderer {
     if (this.raf) cancelAnimationFrame(this.raf);
     if (this.blinkTimer) clearInterval(this.blinkTimer);
     this.dprQuery?.removeEventListener('change', this.onDprChange);
-    this.canvas.remove();
+    this.atlas?.clear();
+    this.element.remove();
   }
 }

@@ -29,6 +29,7 @@ export type {
   Disposable,
   RenderSource,
 } from './core.js';
+export type { RowDecoration } from './cells.js';
 
 export { ColorResolver, buildPalette, defaultTheme, themeExtra } from './theme.js';
 export type { Theme } from './theme.js';
@@ -36,7 +37,9 @@ export type { Theme } from './theme.js';
 export * from './keys.js';
 
 export { CanvasRenderer } from './canvas.js';
-export type { CanvasRendererOptions, PaintInfo } from './canvas.js';
+export type { CanvasRendererOptions, PaintInfo, HoverRange, CursorStyle } from './canvas.js';
+export { GlyphAtlas } from './glyph-atlas.js';
+export type { GlyphAtlasOptions, GlyphAtlasStats, GlyphSlot } from './glyph-atlas.js';
 
 export { DOMRenderer } from './dom-renderer.js';
 export type { DOMRendererOptions } from './dom-renderer.js';

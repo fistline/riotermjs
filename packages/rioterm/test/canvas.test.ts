@@ -16,7 +16,7 @@ describe('CanvasRenderer', () => {
     const ctx = installRecordingContext();
     const term = makeTerminal({ cols: 20, rows: 6 });
     const paints: PaintInfo[] = [];
-    const renderer = new CanvasRenderer(term, { onPaint: (p) => paints.push(p) });
+    const renderer = new CanvasRenderer(term, { glyphCache: 'off', onPaint: (p) => paints.push(p) });
     term.write('one\r\ntwo\r\nthree');
     renderer.render();
     expect(paints.at(-1)!.rows).toBe(6);
@@ -41,7 +41,7 @@ describe('CanvasRenderer', () => {
     installRecordingContext();
     const term = makeTerminal({ cols: 20, rows: 6 });
     const paints: PaintInfo[] = [];
-    const renderer = new CanvasRenderer(term, { onPaint: (p) => paints.push(p) });
+    const renderer = new CanvasRenderer(term, { glyphCache: 'off', onPaint: (p) => paints.push(p) });
     renderer.render();
     term.write('\x1b[4;1H');
     renderer.render();
@@ -53,7 +53,7 @@ describe('CanvasRenderer', () => {
   it('keeps a wide glyph within two cells and covers it with the block cursor', () => {
     const ctx = installRecordingContext();
     const term = makeTerminal({ cols: 20, rows: 2 });
-    const renderer = new CanvasRenderer(term);
+    const renderer = new CanvasRenderer(term, { glyphCache: 'off' });
     term.write('한\x1b[1;1H');
     renderer.render();
     const calls = ctx.take();

@@ -64,6 +64,20 @@ export interface Snapshot {
   dirtyRows: boolean[];
   /** Cursor shape the program asked for (DECSCUSR); renderers fall back to their option. */
   cursorShape?: 'block' | 'bar' | 'underline';
+  /**
+   * The cursor row is inside the viewport (cursorLine is a viewport row).
+   * Sources whose viewport can scroll while the cursor stays visible set
+   * it; otherwise renderers show the cursor only at displayOffset 0.
+   */
+  cursorInView?: boolean;
+}
+
+/** A highlighted column span of one viewport row (search hits). Inclusive. */
+export interface RowDecoration {
+  start: number;
+  end: number;
+  /** The current hit (drawn with the active colours). */
+  active?: boolean;
 }
 
 export type Disposable = { dispose(): void };
@@ -78,6 +92,8 @@ export interface RenderSource {
   snapshot(): Snapshot;
   /** Full text of a cell flagged CELL_HAS_CLUSTER (viewport coordinates). */
   clusterText(line: number, col: number): string | undefined;
+  /** Highlighted spans of a viewport row (search). Optional. */
+  decorations?(line: number): RowDecoration[] | undefined;
   onUpdate(fn: () => void): Disposable;
   setCellSize(cellWidth: number, cellHeight: number): void;
   resize(cols: number, rows: number): void;

@@ -159,7 +159,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
       if (key === lastCell) return;
       lastCell = key;
       if (selecting) screen.selectionUpdate(row, col);
-      else if (screen.modes.mouse && (pressed >= 0 || me.target === renderer.canvas)) {
+      else if (screen.modes.mouse && (pressed >= 0 || renderer.element.contains(me.target as Node))) {
         send({ type: 'mouse', action: 'move', button: pressed, col, row, mods: modsOf(me) });
       }
     });
@@ -221,7 +221,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
     const scale = Math.min(1, parent.clientWidth / w || 1, parent.clientHeight / h || 1);
     if (scale === lastScale) return;
     lastScale = scale;
-    Object.assign(renderer.canvas.style, { transformOrigin: '0 0', transform: `scale(${scale})` });
+    Object.assign(renderer.element.style, { transformOrigin: '0 0', transform: `scale(${scale})` });
   };
   const observer = new ResizeObserver(fitBox);
   observer.observe(parent);
