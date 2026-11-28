@@ -45,6 +45,33 @@ export { attachInput, isCjkChar, PreeditOverlay } from './input.js';
 export type { InputSink, InputOptions, InputHandle } from './input.js';
 
 export { open } from './dom.js';
+
+export {
+  RemoteScreen,
+  decodeFrame,
+  runCells,
+  RUN_BOLD,
+  RUN_ITALIC,
+  RUN_UNDERLINE,
+  RUN_INVERSE,
+  RUN_DIM,
+  RUN_STRIKE,
+  RUN_HIDDEN,
+  RUN_LINK,
+} from './remote.js';
+export type {
+  RemoteScreenOptions,
+  WireFrame,
+  WireSnapshot,
+  WireDamage,
+  WireLine,
+  WireRun,
+  WireCursor,
+  WireInput,
+  Mods,
+} from './remote.js';
+export { mountRemote } from './remote-dom.js';
+export type { MountRemoteOptions, RemoteHandle } from './remote-dom.js';
 export type { OpenOptions, RioTermHandle, LinkHandler } from './dom.js';
 
 export { PredictionEngine, PredictionStats } from './predict.js';

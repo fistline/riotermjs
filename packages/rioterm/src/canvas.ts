@@ -429,7 +429,7 @@ export class CanvasRenderer {
     // A block or underline over a wide glyph covers both of its cells.
     const cursorW = ((snap.cells[idx0] >>> 21) & 0b11) === WIDE_WIDE ? cw * 2 : cw;
     ctx.fillStyle = this.opts.theme.cursor;
-    switch (this.opts.cursorStyle) {
+    switch (snap.cursorShape ?? this.opts.cursorStyle) {
       case 'bar':
         ctx.fillRect(x, y, 2, ch);
         break;

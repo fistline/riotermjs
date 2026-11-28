@@ -25,7 +25,7 @@ function closure(file: string, seen = new Set<string>()): Set<string> {
 }
 
 describe('renderer boundary', () => {
-  for (const entry of ['canvas.ts', 'dom-renderer.ts', 'theme.ts', 'cells.ts']) {
+  for (const entry of ['canvas.ts', 'dom-renderer.ts', 'theme.ts', 'cells.ts', 'input.ts', 'remote.ts', 'remote-dom.ts', 'remote-entry.ts']) {
     it(`${entry} does not pull in the wasm core`, () => {
       const deps = [...closure(entry)];
       expect(deps).not.toContain('core.ts');

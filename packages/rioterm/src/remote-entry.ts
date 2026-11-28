@@ -1,0 +1,15 @@
+// `rioterm/remote`: renderers + input + RemoteScreen, without the wasm
+// core. For embedders whose VT runs elsewhere (native, over IPC).
+
+export * from './cells.js';
+export { ColorResolver, buildPalette, defaultTheme } from './theme.js';
+export type { Theme } from './theme.js';
+export { CanvasRenderer } from './canvas.js';
+export type { CanvasRendererOptions, PaintInfo } from './canvas.js';
+export { DOMRenderer } from './dom-renderer.js';
+export type { DOMRendererOptions } from './dom-renderer.js';
+export { attachInput, isCjkChar, PreeditOverlay } from './input.js';
+export type { InputSink, InputOptions, InputHandle } from './input.js';
+export * from './remote.js';
+export { mountRemote } from './remote-dom.js';
+export type { MountRemoteOptions, RemoteHandle } from './remote-dom.js';

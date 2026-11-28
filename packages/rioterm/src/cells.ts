@@ -62,6 +62,8 @@ export interface Snapshot {
   selection: Selection | null;
   /** Rows changed since the previous snapshot. */
   dirtyRows: boolean[];
+  /** Cursor shape the program asked for (DECSCUSR); renderers fall back to their option. */
+  cursorShape?: 'block' | 'bar' | 'underline';
 }
 
 export type Disposable = { dispose(): void };
