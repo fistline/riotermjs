@@ -14,4 +14,6 @@ export { attachInput, isCjkChar, PreeditOverlay } from './input.js';
 export type { InputSink, InputOptions, InputHandle } from './input.js';
 export * from './remote.js';
 export { mountRemote } from './remote-dom.js';
-export type { MountRemoteOptions, RemoteHandle } from './remote-dom.js';
+export type { MountRemoteOptions, RemoteHandle, LinkModifier } from './remote-dom.js';
+export { A11yMirror } from './a11y.js';
+export type { A11yMirrorOptions, A11ySource } from './a11y.js';

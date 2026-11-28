@@ -263,6 +263,15 @@ export class PreeditOverlay {
     } satisfies Partial<CSSStyleDeclaration>);
   }
 
+  /** Host theme or font changed. */
+  setStyle(style: { color?: string; background?: string; font?: string; lineHeight?: number }): void {
+    const st = this.element.style;
+    if (style.color !== undefined) st.color = style.color;
+    if (style.background !== undefined) st.backgroundColor = style.background;
+    if (style.font !== undefined) st.font = style.font;
+    if (style.lineHeight !== undefined) st.lineHeight = `${style.lineHeight}px`;
+  }
+
   /** Move the textarea (and the overlay) to a cell rect in container px. */
   place(rect: { x: number; y: number; height: number }): void {
     Object.assign(this.textarea.style, {
