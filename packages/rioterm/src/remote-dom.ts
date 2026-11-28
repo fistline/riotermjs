@@ -9,7 +9,9 @@
 // selection, search highlight and link hover — none of that is sent.
 //
 // Side effects leave through host callbacks only: onInput (to the VT),
-// onCopy (clipboard), onLink (open a URL), requestRows / onResync (data).
+// onResize (grid size, owner), onCopy (clipboard), onLink (open a URL),
+// requestRows / onResync (data). Without a callback the effect does not
+// happen: this module never touches the clipboard or opens windows.
 
 import { A11yMirror, type A11yMirrorOptions } from './a11y.js';
 import { CanvasRenderer, type CanvasRendererOptions } from './canvas.js';
@@ -18,12 +20,12 @@ import {
   RemoteScreen,
   type LinkHit,
   type Mods,
+  type MouseButton,
   type RowRange,
   type ScrollState,
   type SearchMatch,
-  type WireFrame,
+  type WireData,
   type WireInput,
-  type WireLine,
 } from './remote.js';
 import { defaultTheme, themeExtra, type Theme } from './theme.js';
 
@@ -35,9 +37,11 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   rows?: number;
   /** Semantic input for the remote VT (owner only). */
   onInput?: (event: WireInput) => void;
+  /** The owner's grid changed (fit): resize the session. Never called for observers. */
+  onResize?: (cols: number, rows: number) => void;
   /** A frame was lost or the view resumed: fetch a snapshot and apply() it. */
   onResync?: () => void;
-  /** Scrollback rows the viewport needs; answer with handle.history(). */
+  /** Scrollback rows the viewport needs; answer with the `rows` frame through apply(). */
   requestRows?: (startRowId: number, count: number) => void;
   /** Rows fetched beyond the viewport on each side. Default: one screen. */
   overscan?: number;
@@ -47,7 +51,7 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   linkModifier?: LinkModifier;
   /** Detect plain-text URLs. Default true. */
   detectUrls?: boolean;
-  /** Clipboard writes go here (copy shortcut, copyOnSelect, copySelection()). */
+  /** Clipboard writes go here (copy shortcut, copyOnSelect, copySelection()). Without it nothing is copied. */
   onCopy?: (text: string, range: RowRange | null) => void;
   /** Copy when a mouse selection ends. Default false. */
   copyOnSelect?: boolean;
@@ -72,7 +76,7 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   autoPause?: boolean;
   /** autoPause saw the view hide or show; a host unsubscribes/resubscribes here. */
   onVisibilityChange?: (visible: boolean) => void;
-  /** Return false to keep a keydown from the terminal (host shortcuts). */
+  /** Return false to keep a keydown from the terminal (host shortcuts). Never called for IME keys. */
   customKeyHandler?: (event: KeyboardEvent) => boolean;
   autoFocus?: boolean;
 }
@@ -80,9 +84,13 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
 export interface RemoteHandle {
   screen: RemoteScreen;
   renderer: CanvasRenderer;
-  apply(frame: string | WireFrame): boolean;
-  history(lines: WireLine[], links?: Record<string, string>): void;
+  /** Any frame: snapshot/damage (seq chain) or a `rows` answer. */
+  apply(frame: WireData): boolean;
+  /** A `rows` answer (same as apply() with one). */
+  history(frame: WireData): boolean;
   focus(): void;
+  /** An input method is composing (owner); hosts hold their own shortcuts meanwhile. False for observers. */
+  readonly composing: boolean;
   /** Host theme (resolved colours). */
   setTheme(theme: Theme): void;
   /** Host font; the owner re-fits its grid. */
@@ -90,7 +98,7 @@ export interface RemoteHandle {
   /** Paint search hits found by the VT. */
   setSearchMatches(matches: SearchMatch[], active?: number): void;
   setActiveMatch(index: number, scroll?: boolean): void;
-  /** Copy the selection through onCopy. False when nothing is selected. */
+  /** Copy the selection through onCopy. False when nothing is selected or there is no onCopy. */
   copySelection(): boolean;
   getSelection(): string | undefined;
   selectAll(): void;
@@ -111,6 +119,11 @@ export interface RemoteHandle {
 
 function modsOf(e: MouseEvent | KeyboardEvent): Mods {
   return { shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey };
+}
+
+/** DOM MouseEvent.button -> wire button; back/forward buttons are not reported. */
+function buttonOf(button: number): MouseButton | undefined {
+  return button === 0 ? 'left' : button === 1 ? 'middle' : button === 2 ? 'right' : undefined;
 }
 
 const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'AltGraph', 'Dead']);
@@ -174,10 +187,10 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
   const win = window as unknown as HTMLElement;
 
   const copy = (): boolean => {
+    if (!options.onCopy) return false;
     const text = screen.getSelection();
     if (!text) return false;
-    if (options.onCopy) options.onCopy(text, screen.selectionRange());
-    else void globalThis.navigator?.clipboard?.writeText(text).catch(() => {});
+    options.onCopy(text, screen.selectionRange());
     return true;
   };
   /** Input reached the program: the selection is stale and the reader returns to the bottom. */
@@ -190,8 +203,9 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
 
   let textarea: HTMLTextAreaElement | undefined;
   let preedit: PreeditOverlay | undefined;
+  let input: { readonly composing: boolean } | undefined;
   if (owner) {
-    const resizeSub = screen.onResize((cols, rows) => send({ type: 'resize', cols, rows }));
+    const resizeSub = screen.onResize((cols, rows) => options.onResize?.(cols, rows));
     disposers.push(() => resizeSub.dispose());
 
     textarea = document.createElement('textarea');
@@ -212,7 +226,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
     container.appendChild(preedit.element);
     const overlay = preedit;
 
-    const input = attachInput(
+    const handle = attachInput(
       textarea,
       {
         key(e) {
@@ -225,7 +239,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
           if ([...e.key].length === 1 && !e.ctrlKey && !e.altKey) {
             send({ type: 'text', data: e.key });
           } else {
-            send({ type: 'key', key: e.key, code: e.code, mods: modsOf(e) });
+            send({ type: 'key', key: e.key, code: e.code, mods: modsOf(e), action: 'press' });
           }
           afterInput();
           return true;
@@ -250,7 +264,8 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
         },
       },
     );
-    disposers.push(() => input.dispose());
+    input = handle;
+    disposers.push(() => handle.dispose());
   } else {
     // Observers can select and copy; they own no input surface.
     container.tabIndex = 0;
@@ -264,8 +279,11 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
 
   const linkModifier = options.linkModifier ?? 'none';
   /** The program owns the pointer when it enabled mouse tracking (shift overrides). Owner only. */
-  const programOwns = (e: MouseEvent) => owner && screen.modes.mouse && !e.shiftKey;
-  let pressed = -1;
+  const programOwns = (e: Pick<MouseEvent, 'shiftKey'>) => owner && screen.modes.mouse !== 'none' && !e.shiftKey;
+  /** Button held while the program owns the pointer (null: none). */
+  let pressed: MouseButton | null = null;
+  /** A press went to the program: its release (and drag) do too, even without a button name. */
+  let programPress = false;
   let selecting = false;
   let moved = false;
   let pending: { rowId: number; col: number; kind: 'simple' | 'block' } | null = null;
@@ -280,7 +298,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
     mods: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>,
   ) => {
     let link: LinkHit | undefined;
-    if (at && options.onLink && !selecting && !(owner && screen.modes.mouse && !mods.shiftKey)) {
+    if (at && options.onLink && !selecting && !programOwns(mods)) {
       const { col, row } = renderer.cellAt(at.x, at.y);
       const hit = screen.linkAt(row, col);
       if (hit && modifierHeld(mods, linkModifier)) link = hit;
@@ -295,8 +313,10 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
     e.preventDefault();
     const { col, row } = renderer.cellAt(e.clientX, e.clientY);
     if (programOwns(e)) {
-      pressed = e.button;
-      send({ type: 'mouse', action: 'press', button: e.button, col, row, mods: modsOf(e) });
+      const button = buttonOf(e.button);
+      programPress = true;
+      pressed = button ?? null;
+      if (button) send({ type: 'mouse', action: { kind: 'press' }, button, col, row, mods: modsOf(e) });
       return;
     }
     if (e.button === 2) {
@@ -342,21 +362,29 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
       screen.selectionUpdate(row, col);
       return;
     }
-    if (owner && screen.modes.mouse && (pressed >= 0 || renderer.element.contains(e.target as Node))) {
+    // Motion only when the program asked for it: 'drag' while a button
+    // is held, 'motion' always over the view (button 'none' if none held).
+    const mode = screen.modes.mouse;
+    const wantsMotion = (mode === 'drag' && pressed !== null) || mode === 'motion';
+    if (owner && wantsMotion && (programPress || renderer.element.contains(e.target as Node))) {
       const { col, row } = renderer.cellAt(e.clientX, e.clientY);
       const key = `${row}:${col}`;
       if (key === lastCell) return;
       lastCell = key;
-      send({ type: 'mouse', action: 'move', button: pressed, col, row, mods: modsOf(e) });
+      send({ type: 'mouse', action: { kind: 'move' }, button: pressed ?? 'none', col, row, mods: modsOf(e) });
     }
   });
 
   on(win, 'mouseup', (ev) => {
     const e = ev as MouseEvent;
-    if (pressed >= 0) {
-      const { col, row } = renderer.cellAt(e.clientX, e.clientY);
-      send({ type: 'mouse', action: 'release', button: pressed, col, row, mods: modsOf(e) });
-      pressed = -1;
+    if (programPress) {
+      // X10 reports presses only.
+      if (pressed && screen.modes.mouse !== 'x10' && screen.modes.mouse !== 'none') {
+        const { col, row } = renderer.cellAt(e.clientX, e.clientY);
+        send({ type: 'mouse', action: { kind: 'release' }, button: pressed, col, row, mods: modsOf(e) });
+      }
+      pressed = null;
+      programPress = false;
       return;
     }
     if (!selecting) return;
@@ -390,7 +418,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
   on(win, 'keydown', onModifier);
   on(win, 'keyup', onModifier);
 
-  // ---- wheel: program (mouse mode), alternate scroll (alt screen), or the local viewport
+  // ---- wheel: the program (when it takes the wheel), else the local viewport
 
   let wheelAcc = 0;
   on(
@@ -406,21 +434,20 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
             ? -e.deltaY * screen.options.rows
             : -e.deltaY / renderer.cellHeight;
       if (!Number.isFinite(lines)) return;
-      // Trackpads send fractions of a line; keep them instead of dropping them.
+      // Trackpads send fractions of a line; keep them instead of dropping
+      // them, but not across a change of direction.
+      if (Math.sign(lines) !== Math.sign(wheelAcc)) wheelAcc = 0;
       wheelAcc += lines * sens;
       const whole = Math.trunc(wheelAcc);
       if (whole === 0) return;
       wheelAcc -= whole;
-      if (programOwns(e)) {
+      // wheelToProgram covers mouse tracking and alternate scroll (alt
+      // screen + 1007); the VT encodes either. Shift keeps the wheel local.
+      if (owner && screen.modes.wheelToProgram && !e.shiftKey) {
         const { col, row } = renderer.cellAt(e.clientX, e.clientY);
-        for (let i = 0; i < Math.abs(whole); i++) {
-          send({ type: 'mouse', action: 'wheel', button: whole > 0 ? 4 : 5, col, row, mods: modsOf(e) });
-        }
-      } else if (screen.altScreen) {
-        // No scrollback on the alternate screen: arrows, as xterm does.
-        const key = whole > 0 ? 'ArrowUp' : 'ArrowDown';
-        for (let i = 0; i < Math.abs(whole); i++) send({ type: 'key', key, code: key, mods: modsOf(e) });
-      } else {
+        send({ type: 'mouse', action: { kind: 'wheel', lines: whole }, button: 'none', col, row, mods: modsOf(e) });
+      } else if (!screen.altScreen) {
+        // The alternate screen has no scrollback: nothing to scroll.
         screen.scrollLines(whole);
       }
     },
@@ -571,8 +598,11 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
     screen,
     renderer,
     apply: (frame) => screen.apply(frame),
-    history: (lines, links) => screen.history(lines, links),
+    history: (frame) => screen.history(frame),
     focus: () => (textarea ?? container).focus(),
+    get composing() {
+      return input?.composing ?? false;
+    },
     setTheme(next) {
       theme = next;
       renderer.setTheme(next);

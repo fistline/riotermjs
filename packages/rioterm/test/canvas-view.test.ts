@@ -6,8 +6,9 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { CanvasRenderer, RemoteScreen, defaultTheme, type WireFrame } from '../src/remote-entry.js';
+import { CanvasRenderer, RemoteScreen, defaultTheme, type WireCursorShape } from '../src/remote-entry.js';
 import { installRecordingContext } from './canvas-context.js';
+import { cursorAt, wireFrame } from './wire-frames.js';
 
 const COLS = 20;
 const ROWS = 4;
@@ -16,12 +17,12 @@ afterEach(() => {
   for (const c of cleanups.splice(0)) c();
 });
 
-function setup(options: ConstructorParameters<typeof CanvasRenderer>[1] = {}) {
+function setup(options: ConstructorParameters<typeof CanvasRenderer>[1] = {}, shape: WireCursorShape = 'block') {
   const ctx = installRecordingContext();
   const s = new RemoteScreen(COLS, ROWS);
   const r = new CanvasRenderer(s, options);
   cleanups.push(() => r.dispose());
-  s.apply({ type: 'snapshot', seq: 1, cols: COLS, rows: ROWS, cursor: { row: 0, col: 0, visible: true }, lines: [{ y: 0, runs: [{ x: 0, text: 'abc', widths: [1, 1, 1] }] }] } as WireFrame);
+  s.apply(wireFrame('snapshot', { cols: COLS, rows: ROWS, cursor: { ...cursorAt(), shape }, lines: [{ y: 0, runs: [{ x: 0, text: 'abc' }] }] }));
   return { ctx, s, r };
 }
 
@@ -36,7 +37,9 @@ describe('CanvasRenderer view contract', () => {
   });
 
   it('draws the active cursor style when focused and the inactive one when not', () => {
-    const { ctx, r } = setup({ cursorStyle: 'bar', cursorInactiveStyle: 'underline' });
+    // v1 frames always carry the VT's shape, and it wins over cursorStyle
+    // (which still applies to sources without one, the wasm terminal).
+    const { ctx, r } = setup({ cursorStyle: 'underline', cursorInactiveStyle: 'underline' }, 'bar');
     const cursorRects = () =>
       ctx.take().filter((c) => c.op.endsWith('Rect') && c.fillStyle === defaultTheme.cursor).map((c) => [c.op, c.args[2], c.args[3]]);
     r.render();
@@ -51,7 +54,7 @@ describe('CanvasRenderer view contract', () => {
     r.render();
     const raf = vi.spyOn(globalThis, 'requestAnimationFrame');
     r.pause();
-    s.apply({ type: 'damage', seq: 2, cursor: { row: 0, col: 0, visible: true }, lines: [{ y: 1, runs: [{ x: 0, text: 'x', widths: [1] }] }] } as WireFrame);
+    s.apply(wireFrame('damage', { seq: 2, cols: COLS, rows: ROWS, lines: [{ y: 1, runs: [{ x: 0, text: 'x' }] }] }));
     r.schedule();
     expect(raf).not.toHaveBeenCalled();
     r.resume();

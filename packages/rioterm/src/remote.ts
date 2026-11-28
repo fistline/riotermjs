@@ -4,8 +4,9 @@
 // this class packs them into the same cell words the wasm core produces,
 // so CanvasRenderer and DOMRenderer draw them unchanged.
 //
-// Rows are addressed by a stable absolute row id (`rowId`) that survives
-// scrollback eviction; the viewport is a window over row ids, and the
+// Frames are wire v1 (./wire.ts). Rows are addressed by a stable absolute
+// row id that survives scrollback eviction, valid within one epoch; the
+// viewport is a window over row ids, and the
 // scrollback itself stays with the VT — this view keeps only the rows
 // around what it shows and asks for the rest. Everything per view lives
 // here and is never sent: viewport position, selection, search highlight,
@@ -32,91 +33,29 @@ import {
   type Selection,
   type Snapshot,
 } from './cells.js';
+import {
+  RUN_BOLD,
+  RUN_DIM,
+  RUN_HIDDEN,
+  RUN_INVERSE,
+  RUN_ITALIC,
+  RUN_STRIKE,
+  RUN_UNDERLINE,
+  WireError,
+  decodeFrame,
+  runCells,
+  type WireCursor,
+  type WireData,
+  type WireFrame,
+  type WireLine,
+  type WireLink,
+  type WireMark,
+  type WireModes,
+} from './wire.js';
 
 // ---------------------------------------------------------------- wire
 
-/** Run attribute bits on the wire. */
-export const RUN_BOLD = 1;
-export const RUN_ITALIC = 2;
-export const RUN_UNDERLINE = 4;
-export const RUN_INVERSE = 8;
-export const RUN_DIM = 16;
-export const RUN_STRIKE = 32;
-export const RUN_HIDDEN = 64;
-export const RUN_LINK = 128;
-
-export interface WireRun {
-  x: number;
-  text: string;
-  /**
-   * Cell width per cluster of `text` (0 = joins the previous cell:
-   * combining mark, ZWJ, VS16). Widths come from the VT; nothing is
-   * re-measured here.
-   */
-  widths: number[];
-  /**
-   * Code points per cluster, parallel to `widths`. Omitted when every
-   * cluster is one code point. Without it, units are code points when
-   * the counts match `widths`, else grapheme clusters.
-   */
-  lens?: number[];
-  /** '#rrggbb', 'ansi:N' (0-255) or 'default'. */
-  fg?: string;
-  bg?: string;
-  flags?: number;
-  /** Key into the frame's link table (OSC 8). */
-  link?: number | string;
-}
-
-export interface WireLine {
-  /** Viewport row (0 = top of the live screen). */
-  y: number;
-  /** Stable absolute row id. Defaults to topRowId + y. */
-  rowId?: number;
-  /** @deprecated P0 name of rowId; read by decodeFrame only. */
-  id?: number;
-  wrapped?: boolean;
-  runs: WireRun[];
-}
-
-export interface WireCursor {
-  row: number;
-  col: number;
-  visible: boolean;
-  shape?: 'block' | 'bar' | 'underline';
-}
-
-interface WireFrameBase {
-  seq: number;
-  cursor: WireCursor;
-  altScreen?: boolean;
-  /** Row id of the live screen's top row. Derived from a line's rowId - y when absent. */
-  topRowId?: number;
-  /** @deprecated P0 name of topRowId; read by decodeFrame only. */
-  topId?: number;
-  /** Oldest row id the VT still holds (scrollback start). */
-  oldestRowId?: number;
-  /** OSC 8 targets referenced by runs. */
-  links?: Record<string, string>;
-  /** Program-side input modes the view needs for its own decisions. */
-  modes?: { mouse?: boolean; bracketedPaste?: boolean };
-  lines: WireLine[];
-}
-
-export interface WireSnapshot extends WireFrameBase {
-  type: 'snapshot';
-  cols: number;
-  rows: number;
-  title?: string;
-  /** Rows in scrollback above the live screen (oldestRowId = topRowId - scrollbackLen). */
-  scrollbackLen?: number;
-}
-
-export interface WireDamage extends WireFrameBase {
-  type: 'damage';
-}
-
-export type WireFrame = WireSnapshot | WireDamage;
+export * from './wire.js';
 
 export interface Mods {
   shift: boolean;
@@ -125,46 +64,48 @@ export interface Mods {
   meta: boolean;
 }
 
-/** View -> VT semantic input (the VT encodes for the program's modes). */
+export type MouseButton = 'left' | 'middle' | 'right' | 'none';
+
+/** Positive wheel lines = towards history (up). */
+export type MouseAction = { kind: 'press' } | { kind: 'release' } | { kind: 'move' } | { kind: 'wheel'; lines: number };
+
+/**
+ * View -> VT semantic input: exactly the backend's InputEvent JSON. The VT
+ * encodes for the program's modes; the view never builds a sequence.
+ */
 export type WireInput =
   | { type: 'text'; data: string }
-  | { type: 'key'; key: string; code: string; mods: Mods }
+  | {
+      type: 'key';
+      /** DOM KeyboardEvent.key / .code. */
+      key: string;
+      code: string;
+      mods: Mods;
+      action: 'press' | 'repeat' | 'release';
+      /** An input method owns the key (never sent by mountRemote). */
+      composing?: boolean;
+    }
   | {
       type: 'mouse';
-      action: 'press' | 'release' | 'move' | 'wheel';
-      /** 0 left, 1 middle, 2 right; wheel: 4 up, 5 down; move without button: -1. */
-      button: number;
+      action: MouseAction;
+      /** 'none' = motion with no button held. */
+      button: MouseButton;
+      /** 0-based viewport cell. */
       col: number;
       row: number;
       mods: Mods;
     }
   | { type: 'focus'; focused: boolean }
-  | { type: 'paste'; data: string }
-  | { type: 'resize'; cols: number; rows: number };
-
-/**
- * The only place that knows the frame encoding. JSON (or an already
- * parsed object) today; the product's binary layout replaces the parse
- * and nothing else. Output field names are the normalized ones (rowId,
- * topRowId); P0 names (id, topId) are accepted.
- */
-export function decodeFrame(data: string | WireFrame): WireFrame {
-  const frame = typeof data === 'string' ? (JSON.parse(data) as WireFrame) : data;
-  if (frame.topRowId === undefined && frame.topId !== undefined) frame.topRowId = frame.topId;
-  for (const line of frame.lines) {
-    if (line.rowId === undefined && line.id !== undefined) line.rowId = line.id;
-    if (frame.topRowId === undefined && line.rowId !== undefined) frame.topRowId = line.rowId - line.y;
-  }
-  return frame;
-}
+  | { type: 'paste'; data: string };
 
 // ---------------------------------------------------------------- packing
 
-const FG_DEFAULT = (COLOR_NAMED << 24) | 256;
-const BG_DEFAULT = (COLOR_NAMED << 24) | 257;
+export const FG_DEFAULT = (COLOR_NAMED << 24) | 256;
+export const BG_DEFAULT = (COLOR_NAMED << 24) | 257;
 
 const colorCache = new Map<string, number>();
-function packColor(color: string | undefined, fallback: number): number {
+/** A wire colour ('ansi:N', '#rrggbb', omitted/'default') as a packed cell colour word. */
+export function packColor(color: string | undefined, fallback: number): number {
   if (color === undefined || color === 'default') return fallback;
   let packed = colorCache.get(color);
   if (packed === undefined) {
@@ -180,7 +121,8 @@ function packColor(color: string | undefined, fallback: number): number {
   return packed;
 }
 
-function packFlags(flags = 0): number {
+/** Wire RUN_* bits as packed StyleFlags. */
+export function packFlags(flags = 0): number {
   return (
     (flags & RUN_BOLD ? STYLE_BOLD : 0) |
     (flags & RUN_ITALIC ? STYLE_ITALIC : 0) |
@@ -192,45 +134,12 @@ function packFlags(flags = 0): number {
   );
 }
 
-const segmenter =
-  typeof Intl !== 'undefined' && 'Segmenter' in Intl
-    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-    : undefined;
-
-/** Split run text into [text, width] cells following the run's widths. */
-export function runCells(run: WireRun): Array<[string, number]> | undefined {
-  const cps = [...run.text];
-  let units: string[] | undefined;
-  if (run.lens) {
-    if (run.lens.length !== run.widths.length) return undefined;
-    units = [];
-    let at = 0;
-    for (const n of run.lens) {
-      if (n < 1 || at + n > cps.length) return undefined;
-      units.push(cps.slice(at, at + n).join(''));
-      at += n;
-    }
-    if (at !== cps.length) return undefined;
-  } else if (cps.length === run.widths.length) units = cps;
-  else if (segmenter) {
-    const graphemes = Array.from(segmenter.segment(run.text), (s) => s.segment);
-    if (graphemes.length === run.widths.length) units = graphemes;
-  }
-  if (!units) return undefined;
-  const cells: Array<[string, number]> = [];
-  for (let i = 0; i < units.length; i++) {
-    const w = run.widths[i];
-    if (w === 0 && cells.length > 0) cells[cells.length - 1][0] += units[i];
-    else cells.push([units[i], Math.max(1, w)]);
-  }
-  return cells;
-}
-
 interface Row {
   cells: Uint32Array;
   clusters: Map<number, string> | null;
   links: Array<{ start: number; end: number; uri: string }> | null;
   wrapped: boolean;
+  mark: WireMark | undefined;
 }
 
 /** A position in the shared screen: absolute row id + column. */
@@ -271,6 +180,8 @@ export interface ScrollState {
   follow: boolean;
   /** Row id at the top of the viewport. */
   topRowId: number;
+  /** Epoch the row id belongs to; a state from another epoch restores to the bottom. */
+  epoch: number;
 }
 
 export type SelectionKind = 'simple' | 'block' | 'word' | 'line';
@@ -286,7 +197,8 @@ export interface RemoteScreenOptions {
   /**
    * Fetch rows [startRowId, startRowId + count) of scrollback when the
    * viewport (plus overscan) reaches rows this view does not hold. Feed
-   * the answer to history(). Without it, missing rows render blank.
+   * the answer (a `rows` frame) to apply(). Without it, missing rows
+   * render blank.
    */
   requestRows?: (startRowId: number, count: number) => void;
   /** Rows to fetch beyond the viewport on each side. Default: one screen. */
@@ -301,19 +213,21 @@ export interface RemoteScreenOptions {
 
 export class RemoteScreen implements RenderSource {
   readonly options: { cols: number; rows: number; cellWidth: number; cellHeight: number };
-  /** Frames that could not be decoded into cells (widths/text mismatch). */
+  /** Frames that could not be decoded (WireError) or packed into cells. */
   protocolErrors = 0;
   altScreen = false;
   title = '';
-  modes: { mouse: boolean; bracketedPaste: boolean } = { mouse: false, bracketedPaste: false };
+  modes: WireModes = { mouse: 'none', wheelToProgram: false, bracketedPaste: false, focusEvents: false };
 
+  /** Epoch of the rows held; undefined until the first snapshot. */
+  private epochNo: number | undefined;
   private rowsById = new Map<number, Row>();
   private liveTop = 0;
   private oldest: number | undefined;
   private follow = true;
   private anchorTop = 0;
   private seq = -1;
-  private cursor: WireCursor = { row: 0, col: 0, visible: true };
+  private cursor: WireCursor = { row: 0, col: 0, visible: true, shape: 'block' };
   private cellBuf: Uint32Array;
   private dirty: boolean[];
   private allDirty = true;
@@ -380,9 +294,19 @@ export class RemoteScreen implements RenderSource {
 
   // ---- frames
 
-  /** Apply one snapshot or damage frame. Returns false when it was dropped. */
-  apply(input: string | WireFrame): boolean {
-    const frame = decodeFrame(input);
+  /**
+   * Apply one frame (binary v1, debug JSON or an object). Snapshot and
+   * damage frames form the seq chain; `rows` answers go to history().
+   * Returns false when the frame was dropped; an undecodable frame
+   * (WireError) counts in protocolErrors and asks for a snapshot.
+   */
+  apply(input: WireData): boolean {
+    const frame = this.decode(input);
+    if (!frame) {
+      this.resync();
+      return false;
+    }
+    if (frame.type === 'rows') return this.history(frame);
     if (this.paused && frame.type === 'damage') {
       // Hidden view (it should have unsubscribed): drop it; resume() asks
       // for a snapshot anyway.
@@ -390,69 +314,98 @@ export class RemoteScreen implements RenderSource {
       return false;
     }
     if (frame.type === 'snapshot') {
-      const reflowed = frame.cols !== this.options.cols;
       if (frame.cols !== this.options.cols || frame.rows !== this.options.rows) {
         this.allocate(frame.cols, frame.rows);
       }
-      // A reflow renumbers rows: the selection and a scrolled position no
-      // longer point at the same text.
-      if (reflowed) {
+      if (frame.epoch !== this.epochNo) {
+        // Rows were renumbered (reflow, alternate screen, clear): anything
+        // held by row id points at other text now.
+        this.epochNo = frame.epoch;
         this.sel = null;
         this.follow = true;
+        this.matches = [];
+        this.activeMatch = -1;
+        this.decoByRow.clear();
       }
       this.rowsById.clear();
       this.requested.clear();
       this.title = frame.title ?? this.title;
       this.allDirty = true;
       this.stale = false;
-      if (frame.scrollbackLen !== undefined && frame.topRowId !== undefined) {
-        this.oldest = frame.topRowId - frame.scrollbackLen;
-      }
-    } else if (frame.seq !== this.seq + 1) {
+    } else if (frame.epoch !== this.epochNo || frame.seq !== this.seq + 1) {
+      // A gap, or an epoch this view does not have: only a snapshot helps.
       this.resync();
       return false;
+    } else if (frame.title !== undefined) {
+      this.title = frame.title;
     }
     this.seq = frame.seq;
-    if (frame.oldestRowId !== undefined) this.oldest = frame.oldestRowId;
-    const top = frame.topRowId ?? this.liveTop;
+    this.oldest = frame.topId - frame.scrollbackLen;
     const prevView = this.viewTop();
-    if (top !== this.liveTop) this.liveTop = top;
+    this.liveTop = frame.topId;
     this.cursor = frame.cursor;
-    if (frame.altScreen !== undefined && frame.altScreen !== this.altScreen) {
-      // The alternate screen numbers its rows on its own: rows held from
-      // the other screen may share ids, so forget them both ways.
+    if (frame.altScreen !== this.altScreen) {
+      // The alternate screen numbers its rows on its own (the VT bumps the
+      // epoch, so this arrives as a snapshot); forget rows both ways.
       this.altScreen = frame.altScreen;
       this.rowsById.clear();
       this.requested.clear();
       this.follow = true;
       this.allDirty = true;
     }
-    if (frame.modes) this.modes = { ...this.modes, ...frame.modes };
+    this.modes = frame.modes;
     // Only a following view moves with the live screen; a reader stays put.
     if (this.viewTop() !== prevView) this.allDirty = true;
+    const links = linkTable(frame.links);
     for (const line of frame.lines) {
-      const id = line.rowId ?? this.liveTop + line.y;
-      if (!this.storeLine(id, line, frame.links)) {
+      if (!this.storeLine(line.id, line, links)) {
         this.protocolErrors++;
         this.resync();
         return false;
       }
-      this.markId(id);
+      this.markId(line.id);
     }
     this.evict();
     this.emitUpdate();
     return true;
   }
 
-  /** Scrollback rows answering requestRows (absolute rowId on each line). */
-  history(lines: WireLine[], links?: Record<string, string>): void {
-    for (const raw of lines) {
-      const id = raw.rowId ?? raw.id ?? raw.y;
-      this.requested.delete(id);
-      if (this.storeLine(id, raw, links)) this.markId(id);
+  /**
+   * Scrollback rows answering requestRows: a `rows` frame (any form
+   * apply() takes). Outside the seq chain; dropped when it comes from
+   * another epoch than the rows this view holds.
+   */
+  history(input: WireData): boolean {
+    const frame = this.decode(input);
+    if (!frame || frame.type !== 'rows' || frame.epoch !== this.epochNo) return false;
+    const links = linkTable(frame.links);
+    for (const line of frame.lines) {
+      this.requested.delete(line.id);
+      if (this.storeLine(line.id, line, links)) this.markId(line.id);
       else this.protocolErrors++;
     }
     this.emitUpdate();
+    return true;
+  }
+
+  private decode(input: WireData): WireFrame | undefined {
+    try {
+      return decodeFrame(input);
+    } catch (e) {
+      if (!(e instanceof WireError)) throw e;
+      this.protocolErrors++;
+      return undefined;
+    }
+  }
+
+  /** Epoch of the rows this view holds (-1 before the first snapshot). */
+  get epoch(): number {
+    return this.epochNo ?? -1;
+  }
+
+  /** OSC 133 mark of a held row. */
+  rowMark(rowId: number): WireMark | undefined {
+    return this.rowsById.get(rowId)?.mark;
   }
 
   private resync(): void {
@@ -516,7 +469,7 @@ export class RemoteScreen implements RenderSource {
     }
   }
 
-  private storeLine(id: number, line: WireLine, links?: Record<string, string>): boolean {
+  private storeLine(id: number, line: WireLine, links: Map<number, string> | null): boolean {
     const cols = this.options.cols;
     const cells = new Uint32Array(cols * CELL_WORDS);
     for (let col = 0; col < cols; col++) {
@@ -554,12 +507,12 @@ export class RemoteScreen implements RenderSource {
         }
         col += width;
       }
-      if (run.link !== undefined && links) {
-        const uri = links[String(run.link)];
+      if (run.link && links) {
+        const uri = links.get(run.link);
         if (uri) (rowLinks ??= []).push({ start: run.x, end: Math.min(col, cols) - 1, uri });
       }
     }
-    this.rowsById.set(id, { cells, clusters, links: rowLinks, wrapped: !!line.wrapped });
+    this.rowsById.set(id, { cells, clusters, links: rowLinks, wrapped: !!line.wrapped, mark: line.mark });
     this.gen++;
     return true;
   }
@@ -707,12 +660,15 @@ export class RemoteScreen implements RenderSource {
   }
 
   scrollState(): ScrollState {
-    return { follow: this.following, topRowId: this.viewTop() };
+    return { follow: this.following, topRowId: this.viewTop(), epoch: this.epoch };
   }
 
-  /** Return to a saved position (session switch back). Out-of-range rows clamp. */
+  /**
+   * Return to a saved position (session switch back). Out-of-range rows
+   * clamp; a state from another epoch (rows renumbered) goes to the bottom.
+   */
   restoreScroll(state: ScrollState): void {
-    if (state.follow) this.setTop(this.liveTop);
+    if (state.follow || state.epoch !== this.epoch) this.setTop(this.liveTop);
     else this.setTop(state.topRowId);
   }
 
@@ -1043,6 +999,11 @@ export class RemoteScreen implements RenderSource {
     this.resizeListeners.clear();
     this.rowsById.clear();
   }
+}
+
+function linkTable(links: WireLink[]): Map<number, string> | null {
+  if (links.length === 0) return null;
+  return new Map(links.map((l) => [l.id, l.uri]));
 }
 
 function cmp(a: [number, number], b: [number, number]): number {

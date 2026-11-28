@@ -18,16 +18,13 @@ import {
   WIDE_WIDE,
   mountRemote,
   type PaintInfo,
-  type WireFrame,
   type WireInput,
-  type WireLine,
 } from '../src/remote-entry.js';
 import { installRecordingContext } from './canvas-context.js';
+import { cursorAt as cursor, wireFrame, type LooseFrame, type LooseLine } from './wire-frames.js';
 
-const cursor = (row: number, col: number) => ({ row, col, visible: true });
-
-function snapshot(lines: WireLine[], extra: Partial<WireFrame> = {}): WireFrame {
-  return { type: 'snapshot', seq: 1, cols: 10, rows: 4, cursor: cursor(0, 0), lines, ...extra } as WireFrame;
+function snapshot(lines: LooseLine[], extra: LooseFrame = {}) {
+  return wireFrame('snapshot', { cols: 10, rows: 4, lines, ...extra });
 }
 
 const cell = (snap: ReturnType<RemoteScreen['snapshot']>, row: number, col: number) =>
@@ -37,39 +34,37 @@ describe('RemoteScreen', () => {
   it('packs wide, emoji and decomposed cells from the VT widths; cursor after 한🚀é is col 5', () => {
     const s = new RemoteScreen(10, 4);
     s.apply(
-      snapshot([{ y: 0, runs: [{ x: 0, text: '한🚀é', widths: [2, 2, 1, 0] }] }], {
+      snapshot([{ y: 0, runs: [{ x: 0, text: '한🚀e\u0301', widths: [2, 2, 1, 0] }] }], {
         cursor: cursor(0, 5),
       }),
     );
     const snap = s.snapshot();
-    expect(s.textRow(0)).toBe('한🚀é');
+    expect(s.textRow(0)).toBe('한🚀e\u0301');
     expect((cell(snap, 0, 0)[0] >>> 21) & 3).toBe(WIDE_WIDE);
     expect((cell(snap, 0, 1)[0] >>> 21) & 3).toBe(WIDE_SPACER);
     expect(cell(snap, 0, 2)[0] & 0x1fffff).toBe(0x1f680);
     expect(cell(snap, 0, 4)[0] & CELL_HAS_CLUSTER).toBe(CELL_HAS_CLUSTER);
-    expect(s.clusterText(0, 4)).toBe('é');
+    expect(s.clusterText(0, 4)).toBe('e\u0301');
     expect([snap.cursorLine, snap.cursorCol]).toEqual([0, 5]);
   });
 
-  it('joins ZWJ sequences by code-point widths or by grapheme widths', () => {
-    const family = '\u{1F468}‍\u{1F469}‍\u{1F467}';
+  it('joins ZWJ sequences by per-code-point widths; v0 per-grapheme widths are refused', () => {
+    const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
     const s = new RemoteScreen(10, 4);
-    s.apply(
-      snapshot([
-        { y: 0, runs: [{ x: 0, text: family + '|', widths: [2, 0, 0, 0, 0, 1] }] },
-        { y: 1, runs: [{ x: 0, text: family + '|', widths: [2, 1] }] },
-      ]),
-    );
-    for (const row of [0, 1]) {
-      expect(s.clusterText(row, 0)).toBe(family);
-      expect(s.textRow(row)).toBe(family + '|');
-    }
+    s.apply(snapshot([{ y: 0, runs: [{ x: 0, text: family + '|', widths: [2, 0, 0, 0, 0, 1] }] }]));
+    expect(s.clusterText(0, 0)).toBe(family);
+    expect(s.textRow(0)).toBe(family + '|');
+    expect(s.snapshot().cells[2 * CELL_WORDS] & 0x1fffff).toBe(0x7c);
+    // One width per grapheme (v0) is not a v1 run: refused, nothing changes.
+    expect(s.apply(snapshot([{ y: 0, runs: [{ x: 0, text: family + '|', widths: [2, 1] }] }], { seq: 2 }))).toBe(false);
+    expect(s.protocolErrors).toBe(1);
+    expect(s.textRow(0)).toBe(family + '|');
   });
 
   it('maps colours and attributes', () => {
     const s = new RemoteScreen(10, 4);
     s.apply(
-      snapshot([{ y: 0, runs: [{ x: 1, text: 'ab', widths: [1, 1], fg: 'ansi:1', bg: '#0180ff', flags: 1 | 8 }] }]),
+      snapshot([{ y: 0, runs: [{ x: 1, text: 'ab', fg: 'ansi:1', bg: '#0180ff', flags: 1 | 8 }] }]),
     );
     const c = cell(s.snapshot(), 0, 1);
     expect(c[1]).toBe((COLOR_INDEXED << 24) | 1);
@@ -77,46 +72,56 @@ describe('RemoteScreen', () => {
     expect(c[3]).toBe(STYLE_BOLD | STYLE_INVERSE);
   });
 
-  it('a damage frame dirties only its rows; a seq gap asks for a resync', () => {
+  it('a damage frame dirties only its rows; a seq gap or another epoch asks for a resync', () => {
     const s = new RemoteScreen(10, 4);
     let resyncs = 0;
     s.onResync(() => resyncs++);
+    // Damage before any snapshot: there is nothing to apply it to.
+    expect(s.apply(wireFrame('damage', { seq: 1 }))).toBe(false);
+    expect(resyncs).toBe(1);
     s.apply(snapshot([]));
     s.snapshot();
-    s.apply({ type: 'damage', seq: 2, cursor: cursor(2, 1), lines: [{ y: 2, runs: [{ x: 0, text: 'x', widths: [1] }] }] });
+    s.apply(wireFrame('damage', { seq: 2, cursor: cursor(2, 1), lines: [{ y: 2, runs: [{ x: 0, text: 'x' }] }] }));
     expect(s.snapshot().dirtyRows).toEqual([false, false, true, false]);
-    expect(s.apply({ type: 'damage', seq: 9, cursor: cursor(0, 0), lines: [] })).toBe(false);
-    expect(resyncs).toBe(1);
+    expect(s.apply(wireFrame('damage', { seq: 9 }))).toBe(false);
+    expect(resyncs).toBe(2);
+    // seq 3 follows, but from an epoch this view does not have.
+    expect(s.apply(wireFrame('damage', { seq: 3, epoch: 1 }))).toBe(false);
+    expect(resyncs).toBe(3);
+    expect(s.apply(wireFrame('damage', { seq: 3 }))).toBe(true);
   });
 
   it('a snapshot of another size reallocates the grid', () => {
     const s = new RemoteScreen(10, 4);
-    s.apply(snapshot([{ y: 1, runs: [{ x: 15, text: 'end', widths: [1, 1, 1] }] }], { cols: 20, rows: 2 }));
+    s.apply(snapshot([{ y: 1, runs: [{ x: 15, text: 'end' }] }], { cols: 20, rows: 2 }));
     const snap = s.snapshot();
     expect([snap.cols, snap.rows, snap.cells.length]).toEqual([20, 2, 20 * 2 * CELL_WORDS]);
     expect(s.textRow(1)).toBe(' '.repeat(15) + 'end');
   });
 
-  it('rejects a run whose widths do not match its text', () => {
+  it('rejects a run whose widths do not match its text, and undecodable bytes', () => {
     const s = new RemoteScreen(10, 4);
     let resyncs = 0;
     s.onResync(() => resyncs++);
     expect(s.apply(snapshot([{ y: 0, runs: [{ x: 0, text: 'abc', widths: [1] }] }]))).toBe(false);
     expect(s.protocolErrors).toBe(1);
     expect(resyncs).toBe(1);
+    expect(s.apply(new Uint8Array([2, 1]))).toBe(false);
+    expect(s.protocolErrors).toBe(2);
+    expect(resyncs).toBe(2);
   });
 
   it('addresses rows by stable id: scrolling requests missing history, selection follows its row', () => {
     const asked: Array<[number, number]> = [];
     const s = new RemoteScreen(10, 4, { requestRows: (start, count) => asked.push([start, count]), overscan: 0 });
-    const text = (id: number) => ({ x: 0, text: `r${id}`, widths: [...`r${id}`].map(() => 1) });
-    const live = (top: number): WireLine[] => [0, 1, 2, 3].map((y) => ({ y, id: top + y, runs: [text(top + y)] }));
-    s.apply(snapshot(live(10), { topId: 10 }));
+    const text = (id: number) => ({ x: 0, text: `r${id}` });
+    const live = (top: number): LooseLine[] => [0, 1, 2, 3].map((y) => ({ y, runs: [text(top + y)] }));
+    s.apply(snapshot(live(10), { topId: 10, scrollbackLen: 10 }));
     s.snapshot();
     // Select row id 11 (viewport line 1), then the screen scrolls by one.
     s.selectionBegin(1, 0);
     s.selectionUpdate(1, 2);
-    s.apply({ type: 'damage', seq: 2, topId: 11, cursor: cursor(3, 0), lines: live(11) });
+    s.apply(wireFrame('damage', { seq: 2, topId: 11, scrollbackLen: 11, cursor: cursor(3, 0), lines: live(11) }));
     const snap = s.snapshot();
     expect(snap.selection).toMatchObject({ startLine: 0, endLine: 0 });
     expect(s.getSelection()).toBe('r11');
@@ -124,7 +129,9 @@ describe('RemoteScreen', () => {
     s.scrollLines(2);
     s.snapshot();
     expect(asked).toEqual([[9, 1]]);
-    s.history([{ y: 0, id: 9, runs: [text(9)] }]);
+    // A rows answer from another epoch is dropped; from this one it lands.
+    expect(s.apply(wireFrame('rows', { seq: 2, epoch: 5, lines: [{ y: 0, id: 9, runs: [{ x: 0, text: 'stale' }] }] }))).toBe(false);
+    expect(s.apply(wireFrame('rows', { seq: 2, lines: [{ y: 0, id: 9, runs: [text(9)] }] }))).toBe(true);
     s.snapshot();
     expect(s.textRow(0)).toBe('r9');
     expect(s.displayOffset()).toBe(2);
@@ -134,8 +141,8 @@ describe('RemoteScreen', () => {
     const s = new RemoteScreen(20, 2);
     s.apply(
       snapshot(
-        [{ y: 0, runs: [{ x: 0, text: 'see ', widths: [1, 1, 1, 1] }, { x: 4, text: 'docs', widths: [1, 1, 1, 1], flags: 128, link: 7 }] }],
-        { cols: 20, rows: 2, links: { '7': 'https://example.com/docs' } },
+        [{ y: 0, runs: [{ x: 0, text: 'see ' }, { x: 4, text: 'docs', link: 7 }] }],
+        { cols: 20, rows: 2, links: [{ id: 7, uri: 'https://example.com/docs' }] },
       ),
     );
     expect(s.linkAt(0, 5)).toMatchObject({ uri: 'https://example.com/docs', kind: 'osc8', startCol: 4, endCol: 7 });
@@ -147,10 +154,10 @@ describe('RemoteScreen', () => {
     const s = new RemoteScreen(10, 4);
     const paints: PaintInfo[] = [];
     const r = new CanvasRenderer(s, { onPaint: (p) => paints.push(p) });
-    s.apply(snapshot([{ y: 0, runs: [{ x: 0, text: 'hi', widths: [1, 1] }] }], { cursor: cursor(0, 2) }));
+    s.apply(snapshot([{ y: 0, runs: [{ x: 0, text: 'hi' }] }], { cursor: cursor(0, 2) }));
     r.render();
     expect(paints.at(-1)!.rows).toBe(4);
-    s.apply({ type: 'damage', seq: 2, cursor: cursor(0, 3), lines: [{ y: 0, runs: [{ x: 0, text: 'hi!', widths: [1, 1, 1] }] }] });
+    s.apply(wireFrame('damage', { seq: 2, cursor: cursor(0, 3), lines: [{ y: 0, runs: [{ x: 0, text: 'hi!' }] }] }));
     r.render();
     expect(paints.at(-1)!.rows).toBe(1);
     r.dispose();
@@ -185,8 +192,8 @@ describe('mountRemote', () => {
     comp('compositionend', '한');
     expect(sent).toEqual([
       { type: 'text', data: 'a' },
-      { type: 'key', key: 'Enter', code: '', mods: { shift: false, ctrl: false, alt: false, meta: false } },
-      { type: 'key', key: 'c', code: '', mods: { shift: false, ctrl: true, alt: false, meta: false } },
+      { type: 'key', key: 'Enter', code: '', mods: { shift: false, ctrl: false, alt: false, meta: false }, action: 'press' },
+      { type: 'key', key: 'c', code: '', mods: { shift: false, ctrl: true, alt: false, meta: false }, action: 'press' },
       { type: 'text', data: '한' },
     ]);
     h.dispose();
@@ -197,8 +204,8 @@ describe('mountRemote', () => {
     installRecordingContext();
     const parent = document.createElement('div');
     document.body.appendChild(parent);
-    const sent: WireInput[] = [];
-    const h = mountRemote(parent, { role: 'observer', onInput: (e) => sent.push(e) });
+    const sent: unknown[] = [];
+    const h = mountRemote(parent, { role: 'observer', onInput: (e) => sent.push(e), onResize: (c, r) => sent.push([c, r]) });
     expect(parent.querySelector('textarea')).toBeNull();
     h.screen.resize(40, 10);
     expect(sent).toEqual([]);

@@ -6,12 +6,12 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { CanvasRenderer, GlyphAtlas, RemoteScreen, type WireFrame, type WireLine } from '../src/remote-entry.js';
+import { CanvasRenderer, GlyphAtlas, RemoteScreen } from '../src/remote-entry.js';
 import { installRecordingContext, type DrawCall } from './canvas-context.js';
+import { cursorAt, wireFrame, type LooseLine } from './wire-frames.js';
 
-const cursor = { row: 0, col: 0, visible: false };
-const snap = (lines: WireLine[], cols = 10, rows = 2): WireFrame =>
-  ({ type: 'snapshot', seq: 1, cols, rows, cursor, lines }) as WireFrame;
+const cursor = { ...cursorAt(), visible: false };
+const snap = (lines: LooseLine[], cols = 10, rows = 2) => wireFrame('snapshot', { cols, rows, cursor, lines });
 const run = (x: number, text: string, extra: Record<string, unknown> = {}) => ({
   x,
   text,
@@ -31,7 +31,7 @@ afterEach(() => {
   for (const d of disposers.splice(0)) d();
 });
 
-function setup(lines: WireLine[], cols = 10, rows = 2, glyphCache: 'runs' | 'runs-atlas' | 'atlas' | 'off' = 'atlas') {
+function setup(lines: LooseLine[], cols = 10, rows = 2, glyphCache: 'runs' | 'runs-atlas' | 'atlas' | 'off' = 'atlas') {
   const ctx = installRecordingContext();
   const s = new RemoteScreen(cols, rows);
   const r = new CanvasRenderer(s, { glyphCache });
@@ -66,15 +66,15 @@ describe("glyph atlas (glyphCache: 'atlas')", () => {
   });
 
   it('wide glyphs and clusters are two-cell entries copied to two cells', () => {
-    const family = '\u{1F468}‍\u{1F469}‍\u{1F467}';
+    const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
     const { ctx, r } = setup([
-      { y: 0, runs: [run(0, '한🚀'), { x: 4, text: family, widths: [2, 0, 0, 0, 0] }, run(6, 'é', { widths: [1, 0] })] },
+      { y: 0, runs: [run(0, '한🚀'), { x: 4, text: family, widths: [2, 0, 0, 0, 0] }, run(6, 'e\u0301', { widths: [1, 0] })] },
     ]);
     const cw = r.cellWidth;
     r.render();
     const calls = ctx.take();
     const raster = offMain(calls, r.canvas, 'fillText');
-    expect(raster.map((c) => c.args[0])).toEqual(['한', '🚀', family, 'é']);
+    expect(raster.map((c) => c.args[0])).toEqual(['한', '🚀', family, 'e\u0301']);
     // maxWidth of a wide rasterisation is two cells (device px, dpr 1).
     expect(raster.slice(0, 3).map((c) => c.args[3])).toEqual([cw * 2, cw * 2, cw * 2]);
     expect(raster[3].args[3]).toBe(cw);
@@ -246,7 +246,7 @@ describe('canvas bands', () => {
     const band1 = r.canvases[1].getContext('2d') as unknown as { transform: number[] };
     expect(band1.transform).toEqual([1, 0, 0, 1, 0, -2 * r.cellHeight]);
     // One damaged row repaints on one band only.
-    s.apply({ type: 'damage', seq: 2, cursor, lines: [{ y: 4, runs: [run(0, 'y')] }] } as WireFrame);
+    s.apply(wireFrame('damage', { seq: 2, cols: 10, rows: 5, cursor, lines: [{ y: 4, runs: [run(0, 'y')] }] }));
     r.render();
     const touched = new Set(ctx.take().filter((c) => c.op === 'fillRect').map((c) => c.canvas));
     expect([...touched]).toEqual([r.canvases[2]]);

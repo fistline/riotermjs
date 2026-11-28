@@ -1,51 +1,35 @@
 // @vitest-environment happy-dom
 //
-// RemoteScreen as a per-view window over a VT that runs elsewhere: wire
-// names (rowId), the viewport over row ids (follow the bottom without
-// pulling a reader away, overscan requests, alternate screen), and link
-// detection. No DOM input here; see remote-view.test.ts for mountRemote.
+// RemoteScreen as a per-view window over a VT that runs elsewhere: the
+// viewport over row ids (follow the bottom without pulling a reader away,
+// overscan requests, alternate screen), epochs, row marks and link
+// detection. The codec itself is wire.test.ts; mountRemote is
+// remote-view.test.ts.
 
 import { describe, expect, it } from 'vitest';
 
-import { RemoteScreen, decodeFrame, runCells, type WireFrame, type WireLine } from '../src/remote-entry.js';
+import { RemoteScreen, type WireFrame } from '../src/remote-entry.js';
+import { cursorAt, wireFrame, type LooseFrame, type LooseLine } from './wire-frames.js';
 
 const COLS = 20;
 const ROWS = 4;
-const text = (s: string) => ({ x: 0, text: s, widths: [...s].map((c) => (/[한글]/u.test(c) ? 2 : 1)) });
-const lineAt = (rowId: number, y: number, s: string, wrapped = false): WireLine => ({ y, rowId, wrapped, runs: s ? [text(s)] : [] });
+const text = (s: string) => {
+  const widths = [...s].map((c) => (/[한글]/u.test(c) ? 2 : 1));
+  return widths.some((w) => w !== 1) ? { x: 0, text: s, widths } : { x: 0, text: s };
+};
+const lineAt = (id: number, y: number, s: string, wrapped = false): LooseLine => ({ y, id, wrapped, runs: s ? [text(s)] : [] });
 const live = (top: number, rows: string[]) => rows.map((s, y) => lineAt(top + y, y, s));
-const cursor = (row = 0, col = 0) => ({ row, col, visible: true });
+const cursor = cursorAt;
 
-function snapshot(top: number, rows: string[], extra: Partial<WireFrame> = {}): WireFrame {
-  return { type: 'snapshot', seq: 1, cols: COLS, rows: ROWS, cursor: cursor(), topRowId: top, lines: live(top, rows), ...extra } as WireFrame;
+// Row ids start at 0 and the VT keeps them all: scrollbackLen = topId.
+function snapshot(top: number, rows: string[], extra: LooseFrame = {}): WireFrame {
+  return wireFrame('snapshot', { cols: COLS, rows: ROWS, topId: top, scrollbackLen: top, lines: live(top, rows), ...extra });
 }
 
 let seq = 1;
-function damage(top: number, rows: string[], extra: Partial<WireFrame> = {}): WireFrame {
-  return { type: 'damage', seq: ++seq, cursor: cursor(), topRowId: top, lines: live(top, rows), ...extra } as WireFrame;
+function damage(top: number, rows: string[], extra: LooseFrame = {}): WireFrame {
+  return wireFrame('damage', { seq: ++seq, cols: COLS, rows: ROWS, topId: top, scrollbackLen: top, lines: live(top, rows), ...extra });
 }
-
-// ------------------------------------------------------------ wire names
-
-describe('decodeFrame / runCells', () => {
-  it('normalizes P0 names and derives topRowId from a line rowId', () => {
-    const legacy = decodeFrame(JSON.stringify({ type: 'damage', seq: 2, cursor: cursor(), topId: 7, lines: [{ y: 0, id: 7, runs: [] }] }));
-    expect(legacy.topRowId).toBe(7);
-    expect(legacy.lines[0].rowId).toBe(7);
-    const derived = decodeFrame({ type: 'damage', seq: 2, cursor: cursor(), lines: [{ y: 2, rowId: 42, runs: [] }] });
-    expect(derived.topRowId).toBe(40);
-  });
-
-  it('splits clusters by lens (code points per cluster)', () => {
-    const family = '\u{1F468}‍\u{1F469}';
-    expect(runCells({ x: 0, text: `a${family}é`, widths: [1, 2, 1], lens: [1, 3, 1] })).toEqual([
-      ['a', 1],
-      [family, 2],
-      ['é', 1],
-    ]);
-    expect(runCells({ x: 0, text: 'ab', widths: [1, 1], lens: [1] })).toBeUndefined();
-  });
-});
 
 // ------------------------------------------------------------ viewport
 
@@ -71,18 +55,21 @@ describe('viewport over row ids', () => {
 
   it('scroll state round-trips (session switch back) and clamps to the oldest row', () => {
     const s = new RemoteScreen(COLS, ROWS, { overscan: 0 });
-    s.apply(snapshot(100, ['x', 'y', 'z', 'w'], { scrollbackLen: 50 } as Partial<WireFrame>));
+    s.apply(snapshot(100, ['x', 'y', 'z', 'w'], { scrollbackLen: 50 }));
     s.scrollLines(1000);
-    expect(s.scrollState()).toEqual({ follow: false, topRowId: 50 });
+    expect(s.scrollState()).toEqual({ follow: false, topRowId: 50, epoch: 0 });
     s.scrollToBottom();
-    s.restoreScroll({ follow: false, topRowId: 70 });
+    s.restoreScroll({ follow: false, topRowId: 70, epoch: 0 });
     expect(s.scrollRange()).toMatchObject({ oldestRowId: 50, liveTopRowId: 100, topRowId: 70 });
+    // A state saved in another epoch names other rows: back to the bottom.
+    s.restoreScroll({ follow: false, topRowId: 60, epoch: 7 });
+    expect(s.scrollState()).toEqual({ follow: true, topRowId: 100, epoch: 0 });
   });
 
   it('asks once for the rows around the viewport (overscan), never below the oldest', () => {
     const asked: Array<[number, number]> = [];
     const s = new RemoteScreen(COLS, ROWS, { requestRows: (a, n) => asked.push([a, n]), overscan: 2 });
-    s.apply(snapshot(100, ['a', 'b', 'c', 'd'], { scrollbackLen: 5 } as Partial<WireFrame>));
+    s.apply(snapshot(100, ['a', 'b', 'c', 'd'], { scrollbackLen: 5 }));
     s.snapshot();
     expect(asked).toEqual([[98, 2]]);
     s.scrollLines(3); // top 97
@@ -92,15 +79,75 @@ describe('viewport over row ids', () => {
     expect(asked).toEqual([[98, 2], [95, 3]]);
   });
 
-  it('switching to the alternate screen forgets rows (it numbers rows on its own)', () => {
-    const s = new RemoteScreen(COLS, ROWS);
-    s.apply(snapshot(0, ['n0', 'n1', 'n2', 'n3']));
-    // Only row 0 of the alternate screen arrives: rows 1-3 must not show n1-n3.
-    s.apply({ type: 'damage', seq: 2, cursor: cursor(), topRowId: 0, altScreen: true, lines: [lineAt(0, 0, 'alt0')] } as WireFrame);
+  it('switching to the alternate screen (new epoch) forgets rows; no scrolling there', () => {
+    const asked: Array<[number, number]> = [];
+    const s = new RemoteScreen(COLS, ROWS, { requestRows: (a, n) => asked.push([a, n]), overscan: 0 });
+    s.apply(snapshot(10, ['n10', 'n11', 'n12', 'n13']));
+    s.apply(wireFrame('rows', { lines: [lineAt(9, 0, 'n9')] }));
+    s.scrollLines(1);
+    expect(s.textRow(0)).toBe('n9');
+    // The alternate screen starts its own numbering at the same ids.
+    s.apply(snapshot(10, ['alt0'], { epoch: 1, altScreen: true, seq: 2 }));
+    expect(s.following).toBe(true);
     expect(s.textRow(0)).toBe('alt0');
     expect(s.textRow(1)).toBe('');
     s.scrollLines(5);
     expect(s.displayOffset()).toBe(0);
+    // A late answer for the old screen's rows is from the old epoch: dropped.
+    expect(s.apply(wireFrame('rows', { lines: [lineAt(11, 0, 'n11')] }))).toBe(false);
+    expect(s.textRow(1)).toBe('');
+    // A damage of the old epoch is not applied (gap -> resync).
+    expect(s.apply(damage(10, ['n10'], { seq: 3 }))).toBe(false);
+    expect(s.textRow(0)).toBe('alt0');
+  });
+});
+
+describe('epochs and row marks', () => {
+  it('a snapshot of a new epoch drops selection, search hits and a scrolled position; the same epoch keeps them', () => {
+    const s = new RemoteScreen(COLS, ROWS, { overscan: 0 });
+    s.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13']));
+    s.apply(wireFrame('rows', { lines: [lineAt(8, 0, 'r8'), lineAt(9, 0, 'r9')] }));
+    s.scrollLines(2);
+    s.selectionBegin(0, 0);
+    s.selectionUpdate(0, 1);
+    s.setSearchMatches([{ startRowId: 8, startCol: 0, endRowId: 8, endCol: 1 }]);
+    expect(s.epoch).toBe(0);
+    // A fresh snapshot of the same epoch (resync): row ids still mean the same rows.
+    s.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13'], { seq: 5 }));
+    expect(s.getSelection()).toBe('');
+    expect(s.hasSelection()).toBe(true);
+    expect(s.following).toBe(false);
+    expect(s.decorations(0)).toEqual([{ start: 0, end: 1, active: false }]);
+    // Reflow: new epoch, everything held by id is gone.
+    s.apply(snapshot(4, ['x', '', '', ''], { seq: 6, epoch: 1, cols: 30 }));
+    expect(s.epoch).toBe(1);
+    expect(s.hasSelection()).toBe(false);
+    expect(s.following).toBe(true);
+    expect(s.decorations(0)).toBeUndefined();
+    expect(s.textRow(0)).toBe('x');
+  });
+
+  it('keeps the OSC 133 mark per row, also for history rows', () => {
+    const s = new RemoteScreen(COLS, ROWS);
+    expect(s.epoch).toBe(-1);
+    s.apply(
+      wireFrame('snapshot', {
+        cols: COLS,
+        rows: ROWS,
+        topId: 5,
+        scrollbackLen: 5,
+        lines: [
+          { y: 0, mark: 'prompt', runs: [text('$ ls')] },
+          { y: 1, mark: 'promptcontinuation', runs: [text('> ')] },
+          { y: 2, runs: [text('out')] },
+        ],
+      }),
+    );
+    s.apply(wireFrame('rows', { lines: [{ y: 0, id: 1, mark: 'prompt', runs: [] }] }));
+    expect([1, 5, 6, 7].map((id) => s.rowMark(id))).toEqual(['prompt', 'prompt', 'promptcontinuation', undefined]);
+    // A damage rewriting row 5 without the mark clears it.
+    s.apply(wireFrame('damage', { seq: 2, cols: COLS, rows: ROWS, topId: 5, scrollbackLen: 5, lines: [{ y: 0, runs: [] }] }));
+    expect(s.rowMark(5)).toBeUndefined();
   });
 });
 

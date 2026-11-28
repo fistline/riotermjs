@@ -18,25 +18,30 @@ import {
   type RemoteHandle,
   type WireFrame,
   type WireInput,
-  type WireLine,
+  type WireModes,
 } from '../src/remote-entry.js';
 import { installRecordingContext, type RecordingContext } from './canvas-context.js';
+import { NO_MODES, wireFrame, type LooseFrame, type LooseLine } from './wire-frames.js';
 
 const COLS = 20;
 const ROWS = 4;
-const text = (s: string) => ({ x: 0, text: s, widths: [...s].map((c) => (/[한글]/u.test(c) ? 2 : 1)) });
-const lineAt = (rowId: number, y: number, s: string, wrapped = false): WireLine => ({ y, rowId, wrapped, runs: s ? [text(s)] : [] });
+const text = (s: string) => {
+  const widths = [...s].map((c) => (/[한글]/u.test(c) ? 2 : 1));
+  return widths.some((w) => w !== 1) ? { x: 0, text: s, widths } : { x: 0, text: s };
+};
+const lineAt = (id: number, y: number, s: string, wrapped = false): LooseLine => ({ y, id, wrapped, runs: s ? [text(s)] : [] });
 const live = (top: number, rows: string[]) => rows.map((s, y) => lineAt(top + y, y, s));
-const cursor = (row = 0, col = 0) => ({ row, col, visible: true });
 
-function snapshot(top: number, rows: string[], extra: Partial<WireFrame> = {}): WireFrame {
-  return { type: 'snapshot', seq: 1, cols: COLS, rows: ROWS, cursor: cursor(), topRowId: top, lines: live(top, rows), ...extra } as WireFrame;
+// Row ids start at 0 and the VT keeps them all: scrollbackLen = topId.
+function snapshot(top: number, rows: string[], extra: LooseFrame = {}): WireFrame {
+  return wireFrame('snapshot', { cols: COLS, rows: ROWS, topId: top, scrollbackLen: top, lines: live(top, rows), ...extra });
 }
 
 let seq = 1;
-function damage(top: number, rows: string[], extra: Partial<WireFrame> = {}): WireFrame {
-  return { type: 'damage', seq: ++seq, cursor: cursor(), topRowId: top, lines: live(top, rows), ...extra } as WireFrame;
+function damage(top: number, rows: string[], extra: LooseFrame = {}): WireFrame {
+  return wireFrame('damage', { seq: ++seq, cols: COLS, rows: ROWS, topId: top, scrollbackLen: top, lines: live(top, rows), ...extra });
 }
+const modes = (m: Partial<WireModes>): WireModes => ({ ...NO_MODES, ...m });
 
 let cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -60,7 +65,16 @@ function mount(opts: MountRemoteOptions = {}) {
   const container = parent.firstElementChild as HTMLElement;
   const mouse = (type: string, row: number, col: number, init: MouseEventInit = {}) => {
     const E = type === 'wheel' ? WheelEvent : MouseEvent;
-    const e = new E(type, { bubbles: true, cancelable: true, ...at(row, col), ...init });
+    const full = { bubbles: true, cancelable: true, ...at(row, col), ...init };
+    const e = new E(type, full);
+    // happy-dom's WheelEvent is not a MouseEvent (browsers' is): give it the
+    // pointer position and modifiers a browser would carry.
+    if (type === 'wheel') {
+      const m = full as MouseEventInit;
+      for (const [k, v] of Object.entries({ clientX: m.clientX, clientY: m.clientY, shiftKey: !!m.shiftKey, ctrlKey: !!m.ctrlKey, altKey: !!m.altKey, metaKey: !!m.metaKey })) {
+        if ((e as unknown as Record<string, unknown>)[k] !== v) Object.defineProperty(e, k, { value: v });
+      }
+    }
     (type === 'mousedown' || type === 'wheel' ? h.renderer.canvas : window).dispatchEvent(e);
     return e;
   };
@@ -87,11 +101,14 @@ describe('per-view selection', () => {
 
   it('double click selects a word, triple click the logical line across soft wraps', () => {
     const { h, mouse } = mount();
-    h.apply({
-      ...snapshot(0, []),
-      // A soft-wrapped row is full to its last column (20).
-      lines: [lineAt(0, 0, 'ls -la /tmp/fooooo/b', true), lineAt(1, 1, 'ar done'), lineAt(2, 2, 'next'), lineAt(3, 3, '')],
-    } as WireFrame);
+    h.apply(
+      wireFrame('snapshot', {
+        cols: COLS,
+        rows: ROWS,
+        // A soft-wrapped row is full to its last column (20).
+        lines: [lineAt(0, 0, 'ls -la /tmp/fooooo/b', true), lineAt(1, 1, 'ar done'), lineAt(2, 2, 'next'), lineAt(3, 3, '')],
+      }),
+    );
     mouse('mousedown', 0, 9, { detail: 2 });
     mouse('mouseup', 0, 9);
     // The word continues over the wrap.
@@ -146,7 +163,7 @@ describe('per-view selection', () => {
     expect(auto).toEqual(['ab']);
   });
 
-  it('selection keeps its rows while output scrolls (row ids), and dies on reflow', () => {
+  it('selection keeps its rows while output scrolls (row ids), and dies on reflow (new epoch)', () => {
     const { h, mouse } = mount();
     h.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13']));
     mouse('mousedown', 1, 0);
@@ -154,7 +171,10 @@ describe('per-view selection', () => {
     mouse('mouseup', 1, 2);
     h.apply(damage(12, ['r12', 'r13', 'r14', 'r15']));
     expect(h.getSelection()).toBe('r11');
-    h.apply({ ...snapshot(12, ['x', '', '', '']), cols: COLS + 5 } as WireFrame);
+    // A resync snapshot of the same epoch keeps it.
+    h.apply(snapshot(12, ['r12', 'r13', 'r14', 'r15'], { seq: 5 }));
+    expect(h.screen.hasSelection()).toBe(true);
+    h.apply(snapshot(12, ['x', '', '', ''], { seq: 6, epoch: 1, cols: COLS + 5 }));
     expect(h.screen.hasSelection()).toBe(false);
   });
 });
@@ -187,7 +207,7 @@ describe('decorations and styles', () => {
 
   it('paints search hits in row-id coordinates; the active hit scrolls into view', () => {
     const { h, ctx } = mount({ theme: { ...defaultTheme, searchMatchBackground: '#111111', searchActiveBackground: '#222222' } });
-    h.apply(snapshot(50, ['abc', 'def', 'ghi', 'jkl'], { scrollbackLen: 50 } as Partial<WireFrame>));
+    h.apply(snapshot(50, ['abc', 'def', 'ghi', 'jkl'], { scrollbackLen: 50 }));
     h.setSearchMatches([
       { startRowId: 50, startCol: 1, endRowId: 51, endCol: 0 },
       { startRowId: 10, startCol: 0, endRowId: 10, endCol: 2 },
@@ -264,7 +284,7 @@ describe('accessibility mirror and visibility', () => {
     expect(resyncs).toBe(1);
     const paints: number[] = [];
     (h.renderer as unknown as { opts: { onPaint: (p: { rows: number }) => void } }).opts.onPaint = (p) => paints.push(p.rows);
-    h.apply({ ...snapshot(0, ['b', '', '', '']), seq: 9 } as WireFrame);
+    h.apply(snapshot(0, ['b', '', '', ''], { seq: 9 }));
     h.renderer.render();
     expect(paints).toEqual([ROWS]);
     expect(h.screen.textRow(0)).toBe('b');
@@ -282,47 +302,130 @@ describe('input events a view sends', () => {
     return e;
   };
 
+  const mouseEvents = (sent: WireInput[]) =>
+    sent.filter((e) => e.type === 'mouse').map((e) => {
+      const m = e as Extract<WireInput, { type: 'mouse' }>;
+      return [m.action.kind, m.button, m.row, m.col];
+    });
+
   it('mouse reports only in mouse mode (owner); otherwise the pointer selects', () => {
     const { h, sent, mouse } = mount();
     h.apply(snapshot(0, ['abc', '', '', '']));
     mouse('mousedown', 1, 2);
     mouse('mousemove', 1, 3);
     mouse('mouseup', 1, 3);
-    expect(sent.filter((e) => e.type === 'mouse')).toEqual([]);
-    h.apply(damage(0, ['abc', '', '', ''], { modes: { mouse: true } }));
+    expect(mouseEvents(sent)).toEqual([]);
+    expect(h.screen.hasSelection()).toBe(true);
+    h.apply(damage(0, ['abc', '', '', ''], { modes: modes({ mouse: 'click' }) }));
     mouse('mousedown', 1, 2);
     mouse('mouseup', 1, 2);
-    expect(sent.filter((e) => e.type === 'mouse').map((e) => (e as { action: string }).action)).toEqual(['press', 'release']);
+    mouse('mousedown', 0, 1, { button: 2 });
+    mouse('mouseup', 0, 1, { button: 2 });
+    expect(mouseEvents(sent)).toEqual([
+      ['press', 'left', 1, 2],
+      ['release', 'left', 1, 2],
+      ['press', 'right', 0, 1],
+      ['release', 'right', 0, 1],
+    ]);
+    expect(sent.find((e) => e.type === 'mouse')).toEqual({
+      type: 'mouse',
+      action: { kind: 'press' },
+      button: 'left',
+      col: 2,
+      row: 1,
+      mods: { shift: false, ctrl: false, alt: false, meta: false },
+    });
     // Shift overrides mouse mode: local selection.
     mouse('mousedown', 0, 0, { shiftKey: true });
-    expect(sent.filter((e) => e.type === 'mouse')).toHaveLength(2);
+    expect(mouseEvents(sent)).toHaveLength(4);
   });
 
-  it('wheel: fractions accumulate; alternate screen sends arrows; observer scrolls locally and sends nothing', () => {
+  it('motion follows the mode: x10 presses only, click no motion, drag with a button, motion always', () => {
     const { h, sent, mouse } = mount();
-    h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 } as Partial<WireFrame>));
+    h.apply(snapshot(0, ['abc', '', '', ''], { modes: modes({ mouse: 'x10' }) }));
+    mouse('mousedown', 0, 0);
+    mouse('mousemove', 0, 3);
+    mouse('mouseup', 0, 3);
+    expect(mouseEvents(sent.splice(0))).toEqual([['press', 'left', 0, 0]]);
+    expect(h.screen.hasSelection()).toBe(false);
+
+    h.apply(damage(0, ['abc', '', '', ''], { modes: modes({ mouse: 'click' }) }));
+    mouse('mousedown', 0, 0);
+    mouse('mousemove', 0, 3);
+    mouse('mouseup', 0, 3);
+    expect(mouseEvents(sent.splice(0))).toEqual([['press', 'left', 0, 0], ['release', 'left', 0, 3]]);
+
+    h.apply(damage(0, ['abc', '', '', ''], { modes: modes({ mouse: 'drag' }) }));
+    mouse('mousemove', 1, 1); // no button: not reported in drag mode
+    mouse('mousedown', 0, 0, { button: 1 });
+    mouse('mousemove', 0, 4);
+    mouse('mouseup', 0, 4, { button: 1 });
+    mouse('mousemove', 2, 2);
+    expect(mouseEvents(sent.splice(0))).toEqual([['press', 'middle', 0, 0], ['move', 'middle', 0, 4], ['release', 'middle', 0, 4]]);
+
+    h.apply(damage(0, ['abc', '', '', ''], { modes: modes({ mouse: 'motion' }) }));
+    const over = (row: number, col: number) =>
+      h.renderer.canvas.dispatchEvent(
+        new MouseEvent('mousemove', { bubbles: true, clientX: col * h.renderer.cellWidth + 1, clientY: row * h.renderer.cellHeight + 1 }),
+      );
+    over(3, 5);
+    over(3, 5); // same cell: once
+    expect(mouseEvents(sent.splice(0))).toEqual([['move', 'none', 3, 5]]);
+  });
+
+  it('wheel: fractions accumulate locally; the program gets one event when it takes the wheel; alt screen alone does nothing', () => {
+    const { h, sent, mouse } = mount();
+    h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 }));
     // 0.7 line per event: 0.7, 1.4 (1 line, 0.4 kept), 1.1 (1 line) = 2 lines.
     for (let i = 0; i < 3; i++) mouse('wheel', 0, 0, { deltaY: -0.7, deltaMode: WheelEvent.DOM_DELTA_LINE } as WheelEventInit);
     expect(h.screen.displayOffset()).toBe(2);
-    h.apply(damage(0, ['vim', '', '', ''], { altScreen: true }));
+    expect(sent).toEqual([]);
+    // Alternate screen without wheelToProgram (no 1007): nothing to scroll, nothing sent.
+    h.apply(snapshot(0, ['vim', '', '', ''], { seq: 2, epoch: 1, altScreen: true }));
     mouse('wheel', 0, 0, { deltaY: -2 * h.renderer.cellHeight } as WheelEventInit);
-    expect(sent.filter((e) => e.type === 'key').map((e) => (e as { key: string }).key)).toEqual(['ArrowUp', 'ArrowUp']);
+    expect(sent).toEqual([]);
+    expect(h.screen.displayOffset()).toBe(0);
+    // The VT says the wheel is the program's (alternate scroll or tracking): one event, positive = up.
+    h.apply(damage(0, ['vim', '', '', ''], { seq: 3, epoch: 1, altScreen: true, modes: modes({ wheelToProgram: true }) }));
+    mouse('wheel', 1, 2, { deltaY: -3 * h.renderer.cellHeight } as WheelEventInit);
+    // Reversing drops the 0.1 line still held from above: -1.5 -> one line down.
+    mouse('wheel', 1, 2, { deltaY: 1.5 * h.renderer.cellHeight } as WheelEventInit);
+    expect(sent).toEqual([
+      { type: 'mouse', action: { kind: 'wheel', lines: 3 }, button: 'none', col: 2, row: 1, mods: { shift: false, ctrl: false, alt: false, meta: false } },
+      { type: 'mouse', action: { kind: 'wheel', lines: -1 }, button: 'none', col: 2, row: 1, mods: { shift: false, ctrl: false, alt: false, meta: false } },
+    ]);
+    // No arrow keys are synthesized by the view, ever.
+    expect(sent.some((e) => e.type === 'key')).toBe(false);
+    // Shift keeps the wheel local (the primary screen scrolls its own window).
+    h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { seq: 4, epoch: 2, modes: modes({ mouse: 'click', wheelToProgram: true }) }));
+    mouse('wheel', 0, 0, { deltaY: -2 * h.renderer.cellHeight, shiftKey: true } as WheelEventInit);
+    expect(sent).toHaveLength(2);
+    expect(h.screen.displayOffset()).toBe(2);
 
     const obs = mount({ role: 'observer' });
-    obs.h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 } as Partial<WireFrame>));
+    obs.h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 }));
     obs.mouse('wheel', 0, 0, { deltaY: -3 * obs.h.renderer.cellHeight } as WheelEventInit);
     expect(obs.h.screen.displayOffset()).toBe(3);
-    // Neither alternate-screen arrows nor program mouse reports leave an observer.
-    obs.h.apply({ ...damage(0, ['vim', '', '', ''], { altScreen: true, modes: { mouse: true } }), seq: 2 } as WireFrame);
+    // Program wheel and mouse reports never leave an observer.
+    obs.h.apply(damage(50, ['a', 'b', 'c', 'd'], { seq: 2, modes: modes({ mouse: 'motion', wheelToProgram: true }) }));
     obs.mouse('wheel', 0, 0, { deltaY: -2 * obs.h.renderer.cellHeight } as WheelEventInit);
     obs.mouse('mousedown', 0, 0);
     obs.mouse('mouseup', 0, 0);
     expect(obs.sent).toEqual([]);
+    expect(obs.h.screen.displayOffset()).toBe(5);
+  });
+
+  it('the owner reports its grid through onResize, not onInput', () => {
+    const sizes: Array<[number, number]> = [];
+    const { h, sent } = mount({ onResize: (c, r) => sizes.push([c, r]) });
+    h.screen.resize(40, 10);
+    expect(sizes).toEqual([[40, 10]]);
+    expect(sent).toEqual([]);
   });
 
   it('typing and pasting return a scrolled view to the bottom (scrollOnInput), unless turned off', () => {
     const { h, container, sent } = mount();
-    h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 } as Partial<WireFrame>));
+    h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 }));
     h.scrollLines(10);
     const ta = container.querySelector('textarea')!;
     key(ta, 'x');
@@ -335,7 +438,7 @@ describe('input events a view sends', () => {
     expect(h.screen.following).toBe(true);
 
     const off = mount({ scrollOnInput: false });
-    off.h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 } as Partial<WireFrame>));
+    off.h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 }));
     off.h.scrollLines(10);
     key(off.container.querySelector('textarea')!, 'x');
     expect(off.h.screen.following).toBe(false);
@@ -351,10 +454,44 @@ describe('input events a view sends', () => {
     ta.dispatchEvent(new FocusEvent('focus'));
     ta.dispatchEvent(new FocusEvent('blur'));
     expect(sent).toEqual([
-      { type: 'key', key: 'b', code: '', mods: { shift: false, ctrl: true, alt: false, meta: false } },
+      { type: 'key', key: 'b', code: '', mods: { shift: false, ctrl: true, alt: false, meta: false }, action: 'press' },
       { type: 'focus', focused: true },
       { type: 'focus', focused: false },
     ]);
+  });
+
+  it('IME keys never reach customKeyHandler or the VT; composing is visible to the host', () => {
+    const seen: string[] = [];
+    const { h, container, sent } = mount({ customKeyHandler: (e) => (seen.push(e.key), true) });
+    const ta = container.querySelector('textarea')!;
+    expect(h.composing).toBe(false);
+    const ime = (k: string, init: KeyboardEventInit & { keyCode?: number } = {}) => {
+      const e = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init });
+      Object.defineProperty(e, 'keyCode', { value: init.keyCode ?? 65 });
+      ta.dispatchEvent(e);
+    };
+    ime('Process', { keyCode: 229 });
+    ime('ㅎ', { isComposing: true });
+    ime('한');
+    ime('Unidentified');
+    const comp = (type: string, data: string) => {
+      const e = new Event(type);
+      Object.defineProperty(e, 'data', { value: data });
+      ta.dispatchEvent(e);
+    };
+    comp('compositionstart', '');
+    comp('compositionupdate', '하');
+    expect(h.composing).toBe(true);
+    ime('a', { isComposing: true });
+    comp('compositionend', '하');
+    expect(h.composing).toBe(false);
+    expect(seen).toEqual([]);
+    expect(sent).toEqual([{ type: 'text', data: '하' }]);
+    // A plain key reaches the handler.
+    key(ta, 'x');
+    expect(seen).toEqual(['x']);
+    const obs = mount({ role: 'observer' });
+    expect(obs.h.composing).toBe(false);
   });
 });
 
