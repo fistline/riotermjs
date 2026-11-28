@@ -26,6 +26,25 @@ export interface Theme {
   brightMagenta: string;
   brightCyan: string;
   brightWhite: string;
+  /** Glyph colour under a block cursor (default: background). */
+  cursorAccent?: string;
+  /** Search hits (renderer-side highlight of ranges found by the VT). */
+  searchMatchBackground?: string;
+  searchActiveBackground?: string;
+  searchActiveForeground?: string;
+  /** Scrollbar thumb of mounted views. */
+  scrollbarThumb?: string;
+}
+
+/** Optional theme keys with their fallbacks, so hosts may pass only the 21 base colours. */
+export function themeExtra(theme: Theme): Required<Pick<Theme, 'cursorAccent' | 'searchMatchBackground' | 'searchActiveBackground' | 'searchActiveForeground' | 'scrollbarThumb'>> {
+  return {
+    cursorAccent: theme.cursorAccent ?? theme.background,
+    searchMatchBackground: theme.searchMatchBackground ?? theme.brightBlack,
+    searchActiveBackground: theme.searchActiveBackground ?? theme.yellow,
+    searchActiveForeground: theme.searchActiveForeground ?? theme.black,
+    scrollbarThumb: theme.scrollbarThumb ?? theme.brightBlack,
+  };
 }
 
 /** Rio's default color scheme (rio-vt config/colors/defaults.rs). */
@@ -51,6 +70,11 @@ export const defaultTheme: Theme = {
   brightMagenta: '#C28CB8',
   brightCyan: '#93D3C3',
   brightWhite: '#F8F8F8',
+  cursorAccent: '#0F0D0E',
+  searchMatchBackground: '#6B6B6B',
+  searchActiveBackground: '#FCBA28',
+  searchActiveForeground: '#0F0D0E',
+  scrollbarThumb: '#6B6B6B',
 };
 
 // NamedColor discriminants past the 16 ANSI entries.
@@ -107,6 +131,8 @@ export function buildPalette(theme: Theme): string[] {
 export class ColorResolver {
   readonly theme: Theme;
   private palette: string[];
+  /** Packed word (+ fg/bg role bit) -> CSS string; avoids a string per cell per frame. */
+  private cache = new Map<number, string>();
 
   constructor(theme: Theme = defaultTheme) {
     this.theme = theme;
@@ -115,6 +141,18 @@ export class ColorResolver {
 
   /** Resolve one packed color word to a CSS color. */
   resolve(packed: number, isForeground: boolean): string {
+    // Packed words use 26 bits (kind << 24 | payload); bit 27 keys the role.
+    const key = isForeground ? packed + 0x8000000 : packed;
+    let css = this.cache.get(key);
+    if (css === undefined) {
+      css = this.resolveUncached(packed, isForeground);
+      if (this.cache.size > 4096) this.cache.clear();
+      this.cache.set(key, css);
+    }
+    return css;
+  }
+
+  private resolveUncached(packed: number, isForeground: boolean): string {
     const kind = packed >>> 24;
     const payload = packed & 0xffffff;
     switch (kind) {
