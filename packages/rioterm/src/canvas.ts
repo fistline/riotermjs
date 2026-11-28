@@ -11,6 +11,7 @@ import {
   STYLE_ANY_UNDERLINE,
   STYLE_STRIKEOUT,
   WIDE_SPACER,
+  WIDE_WIDE,
   CELL_HAS_CLUSTER,
   type RenderSource,
   type Snapshot,
@@ -24,12 +25,25 @@ export interface CanvasRendererOptions {
   lineHeight?: number;
   theme?: Theme;
   cursorStyle?: 'block' | 'bar' | 'underline';
+  /** Blink the cursor locally (no terminal traffic). Default false. */
+  cursorBlink?: boolean;
+  /** Called after each painted frame (rows repainted, time spent). */
+  onPaint?: (info: PaintInfo) => void;
 }
+
+export interface PaintInfo {
+  /** Rows repainted this frame (0..rows). */
+  rows: number;
+  /** Milliseconds spent issuing draw calls for the frame. */
+  ms: number;
+}
+
+const BLINK_MS = 530;
 
 export class CanvasRenderer {
   readonly canvas: HTMLCanvasElement;
-  readonly cellWidth: number;
-  readonly cellHeight: number;
+  cellWidth = 0;
+  cellHeight = 0;
 
   /** Common mount point across renderers (see DOMRenderer.element). */
   get element(): HTMLElement {
@@ -39,9 +53,21 @@ export class CanvasRenderer {
   private term: RenderSource;
   private ctx: CanvasRenderingContext2D;
   private colors: ColorResolver;
-  private opts: Required<CanvasRendererOptions>;
+  private opts: Required<Omit<CanvasRendererOptions, 'onPaint'>> & Pick<CanvasRendererOptions, 'onPaint'>;
   private dpr: number;
-  private baseline: number;
+  private baseline = 0;
+  /** Repaint every row on the next frame (resize, dpr/font change, overlay). */
+  private fullRepaint = true;
+  private prevCursor: { line: number; col: number; shown: boolean } | null = null;
+  private prevSelRows: [number, number] | null = null;
+  private prevSelKey = '';
+  private hoverDirty = false;
+  private prevHoverLine = -1;
+  private hadOverlay = false;
+  private blinkOn = true;
+  private blinkTimer: ReturnType<typeof setInterval> | undefined;
+  private dprQuery: MediaQueryList | undefined;
+  private onDprChange = () => this.remeasure();
   private raf = 0;
   private sub: { dispose(): void };
   private hoverLink: { line: number; startCol: number; endCol: number } | null = null;
@@ -59,6 +85,8 @@ export class CanvasRenderer {
       lineHeight: options.lineHeight ?? 1.3,
       theme: options.theme ?? defaultTheme,
       cursorStyle: options.cursorStyle ?? 'block',
+      cursorBlink: options.cursorBlink ?? false,
+      onPaint: options.onPaint,
     };
     this.colors = new ColorResolver(this.opts.theme);
     this.dpr = globalThis.devicePixelRatio || 1;
@@ -66,6 +94,22 @@ export class CanvasRenderer {
     this.canvas = document.createElement('canvas');
     this.ctx = this.canvas.getContext('2d', { alpha: false })!;
 
+    this.measure();
+    term.setCellSize(this.cellWidth, this.cellHeight);
+    this.resizeCanvas();
+    this.watchDpr();
+    if (this.opts.cursorBlink) {
+      this.blinkTimer = setInterval(() => {
+        this.blinkOn = !this.blinkOn;
+        this.schedule();
+      }, BLINK_MS);
+    }
+    this.sub = term.onUpdate(() => this.schedule());
+    this.schedule();
+  }
+
+  /** Font metrics, measured once per font/dpr (not per frame). */
+  private measure(): void {
     const probe = this.ctx;
     probe.font = this.font();
     const metrics = probe.measureText('W');
@@ -74,12 +118,33 @@ export class CanvasRenderer {
     this.baseline = Math.round(
       (this.cellHeight + metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2,
     );
+  }
 
-    term.setCellSize(this.cellWidth, this.cellHeight);
+  /** Moving to a monitor with another devicePixelRatio: re-measure and repaint. */
+  private watchDpr(): void {
+    this.dprQuery?.removeEventListener('change', this.onDprChange);
+    this.dprQuery = globalThis.matchMedia?.(`(resolution: ${this.dpr}dppx)`);
+    this.dprQuery?.addEventListener('change', this.onDprChange);
+  }
+
+  private remeasure(): void {
+    this.dpr = globalThis.devicePixelRatio || 1;
+    this.measure();
+    this.term.setCellSize(this.cellWidth, this.cellHeight);
     this.resizeCanvas();
-    this.sub = term.onUpdate(() => this.schedule());
+    this.watchDpr();
     this.schedule();
   }
+
+  /** Cursor cell in CSS px relative to the canvas (IME preedit/candidate placement). */
+  cursorRect(): { x: number; y: number; width: number; height: number } {
+    const snap = this.lastSnap;
+    const line = snap?.cursorLine ?? 0;
+    const col = snap?.cursorCol ?? 0;
+    return { x: col * this.cellWidth, y: line * this.cellHeight, width: this.cellWidth, height: this.cellHeight };
+  }
+
+  private lastSnap: Snapshot | undefined;
 
   /** All layout runs in CSS px; the context transform carries the dpr. */
   private font(flags = 0): string {
@@ -96,6 +161,7 @@ export class CanvasRenderer {
     this.canvas.style.height = `${rows * this.cellHeight}px`;
     // Setting width/height resets the context state.
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    this.fullRepaint = true;
   }
 
   /** Resize the grid to fill `width` x `height` CSS pixels. */
@@ -130,6 +196,7 @@ export class CanvasRenderer {
         link.endCol === this.hoverLink.endCol);
     if (same) return;
     this.hoverLink = link;
+    this.hoverDirty = true;
     this.schedule();
   }
 
@@ -150,7 +217,9 @@ export class CanvasRenderer {
   }
 
   render(): void {
+    const t0 = performance.now();
     const snap = this.term.snapshot();
+    this.lastSnap = snap;
     if (
       this.canvas.width !== Math.round(snap.cols * this.cellWidth * this.dpr) ||
       this.canvas.height !== Math.round(snap.rows * this.cellHeight * this.dpr)
@@ -161,15 +230,6 @@ export class CanvasRenderer {
     const cw = this.cellWidth;
     const ch = this.cellHeight;
     ctx.textBaseline = 'alphabetic';
-
-    for (let row = 0; row < snap.rows; row++) {
-      this.renderRow(snap, row, cw, ch);
-    }
-    if (this.hoverLink && this.hoverLink.line < snap.rows) {
-      const { line, startCol, endCol } = this.hoverLink;
-      ctx.fillStyle = this.opts.theme.foreground;
-      ctx.fillRect(startCol * cw, line * ch + ch - 2, (endCol - startCol + 1) * cw, 1);
-    }
 
     // Predictive echo owns the cursor while it has unconfirmed guesses: the
     // authoritative cursor still sits behind them (the server has not echoed
@@ -183,11 +243,53 @@ export class CanvasRenderer {
       console.error('rioterm: prediction overlay failed', err);
       overlay = undefined;
     }
-    if (overlay && (overlay.cells.length > 0 || overlay.cursor)) {
-      this.renderPredictions(overlay, cw, ch);
-    } else {
-      this.renderCursor(snap, cw, ch);
+    const hasOverlay = !!overlay && (overlay.cells.length > 0 || !!overlay.cursor);
+    // Overlay cells are not tracked per row; repaint fully while one shows
+    // and once more when it goes away.
+    const full = this.fullRepaint || hasOverlay || this.hadOverlay;
+    this.hadOverlay = hasOverlay;
+
+    const shown =
+      snap.cursorVisible && snap.displayOffset === 0 && (!this.opts.cursorBlink || this.blinkOn);
+    const prev = this.prevCursor;
+    const cursorMoved =
+      !prev || prev.line !== snap.cursorLine || prev.col !== snap.cursorCol || prev.shown !== shown;
+    const sel: [number, number] | null = snap.selection
+      ? [snap.selection.startLine, snap.selection.endLine]
+      : null;
+    const selKey = snap.selection ? JSON.stringify(snap.selection) : '';
+    const selChanged = selKey !== this.prevSelKey;
+    const hoverLine = this.hoverLink?.line ?? -1;
+    const hoverDirty = this.hoverDirty;
+    const touched = (rows: [number, number] | null, row: number) =>
+      rows !== null && row >= rows[0] && row <= rows[1];
+
+    let painted = 0;
+    for (let row = 0; row < snap.rows; row++) {
+      if (
+        full ||
+        snap.dirtyRows[row] ||
+        (cursorMoved && (row === snap.cursorLine || row === prev?.line)) ||
+        (selChanged && (touched(sel, row) || touched(this.prevSelRows, row))) ||
+        (hoverDirty && (row === hoverLine || row === this.prevHoverLine))
+      ) {
+        this.renderRow(snap, row, cw, ch, shown && !hasOverlay && row === snap.cursorLine);
+        painted++;
+      }
     }
+    this.fullRepaint = false;
+    this.prevCursor = { line: snap.cursorLine, col: snap.cursorCol, shown };
+    this.prevSelRows = sel;
+    this.prevSelKey = selKey;
+    this.hoverDirty = false;
+    this.prevHoverLine = hoverLine;
+    // Moving the cursor restarts the blink in the visible phase.
+    if (cursorMoved && this.opts.cursorBlink && prev && (prev.line !== snap.cursorLine || prev.col !== snap.cursorCol)) {
+      this.blinkOn = true;
+    }
+
+    if (hasOverlay) this.renderPredictions(overlay!, cw, ch);
+    this.opts.onPaint?.({ rows: painted, ms: performance.now() - t0 });
   }
 
   private renderPredictions(overlay: Overlay, cw: number, ch: number): void {
@@ -227,10 +329,16 @@ export class CanvasRenderer {
     return true;
   }
 
-  private renderRow(snap: Snapshot, row: number, cw: number, ch: number): void {
+  private renderRow(snap: Snapshot, row: number, cw: number, ch: number, cursor: boolean): void {
     const ctx = this.ctx;
     const y = row * ch;
     const base = row * snap.cols * CELL_WORDS;
+    // Rows repaint independently, so a tall glyph (emoji, accents) must not
+    // leave ink in a neighbouring row that will not be repainted.
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, y, snap.cols * cw, ch);
+    ctx.clip();
 
     // Background pass, merging equal-color runs.
     let runStart = 0;
@@ -288,7 +396,8 @@ export class CanvasRenderer {
         word & CELL_HAS_CLUSTER
           ? (this.term.clusterText(row, col) ?? String.fromCodePoint(codepoint))
           : String.fromCodePoint(codepoint);
-      ctx.fillText(text, col * cw, y + this.baseline);
+      // maxWidth keeps a fallback-font glyph inside its cell(s).
+      ctx.fillText(text, col * cw, y + this.baseline, cw * (wide === WIDE_WIDE ? 2 : 1));
       ctx.globalAlpha = 1;
 
       if (flags & STYLE_ANY_UNDERLINE) {
@@ -298,23 +407,32 @@ export class CanvasRenderer {
         ctx.fillRect(col * cw, y + Math.round(ch / 2), cw * (wide ? 2 : 1), 1);
       }
     }
+    if (this.hoverLink && this.hoverLink.line === row) {
+      const { startCol, endCol } = this.hoverLink;
+      ctx.fillStyle = this.opts.theme.foreground;
+      ctx.fillRect(startCol * cw, y + ch - 2, (endCol - startCol + 1) * cw, 1);
+    }
+    if (cursor) this.renderCursor(snap, cw, ch);
+    ctx.restore();
   }
 
   private renderCursor(snap: Snapshot, cw: number, ch: number): void {
-    if (!snap.cursorVisible || snap.displayOffset !== 0) return;
     const ctx = this.ctx;
     const x = snap.cursorCol * cw;
     const y = snap.cursorLine * ch;
+    const idx0 = (snap.cursorLine * snap.cols + snap.cursorCol) * CELL_WORDS;
+    // A block or underline over a wide glyph covers both of its cells.
+    const cursorW = ((snap.cells[idx0] >>> 21) & 0b11) === WIDE_WIDE ? cw * 2 : cw;
     ctx.fillStyle = this.opts.theme.cursor;
     switch (this.opts.cursorStyle) {
       case 'bar':
         ctx.fillRect(x, y, 2, ch);
         break;
       case 'underline':
-        ctx.fillRect(x, y + ch - 2, cw, 2);
+        ctx.fillRect(x, y + ch - 2, cursorW, 2);
         break;
       default: {
-        ctx.fillRect(x, y, cw, ch);
+        ctx.fillRect(x, y, cursorW, ch);
         // Repaint the glyph under the block in background color.
         const idx = (snap.cursorLine * snap.cols + snap.cursorCol) * CELL_WORDS;
         const word = snap.cells[idx];
@@ -327,7 +445,7 @@ export class CanvasRenderer {
               ? (this.term.clusterText(snap.cursorLine, snap.cursorCol) ??
                 String.fromCodePoint(codepoint))
               : String.fromCodePoint(codepoint);
-          ctx.fillText(text, x, y + this.baseline);
+          ctx.fillText(text, x, y + this.baseline, cursorW);
         }
       }
     }
@@ -336,6 +454,8 @@ export class CanvasRenderer {
   dispose(): void {
     this.sub.dispose();
     if (this.raf) cancelAnimationFrame(this.raf);
+    if (this.blinkTimer) clearInterval(this.blinkTimer);
+    this.dprQuery?.removeEventListener('change', this.onDprChange);
     this.canvas.remove();
   }
 }
