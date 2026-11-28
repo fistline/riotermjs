@@ -41,6 +41,9 @@ export type { CanvasRendererOptions, PaintInfo } from './canvas.js';
 export { DOMRenderer } from './dom-renderer.js';
 export type { DOMRendererOptions } from './dom-renderer.js';
 
+export { attachInput, isCjkChar, PreeditOverlay } from './input.js';
+export type { InputSink, InputOptions, InputHandle } from './input.js';
+
 export { open } from './dom.js';
 export type { OpenOptions, RioTermHandle, LinkHandler } from './dom.js';
 

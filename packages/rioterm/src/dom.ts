@@ -5,6 +5,8 @@ import { Terminal, initWasm, type TerminalOptions } from './core.js';
 import { CanvasRenderer, type CanvasRendererOptions } from './canvas.js';
 import { DOMRenderer } from './dom-renderer.js';
 import { handleKeyboardEvent, modsOf } from './keys.js';
+import { attachInput, PreeditOverlay } from './input.js';
+import { defaultTheme } from './theme.js';
 import { PredictionEngine, type PredictionOptions } from './predict.js';
 
 export interface LinkHandler {
@@ -78,20 +80,33 @@ export async function open(
   container.appendChild(renderer.element);
 
   // Hidden textarea holds focus so keyboard and paste events arrive and
-  // IME composition has somewhere to live.
+  // IME composition has somewhere to live. It sits on the cursor cell
+  // (invisible) so the IME candidate window opens there.
   const textarea = document.createElement('textarea');
   Object.assign(textarea.style, {
     position: 'absolute',
-    left: '-9999px',
+    left: '0',
     top: '0',
-    width: '0',
+    width: '1px',
     height: '0',
     opacity: '0',
+    padding: '0',
+    border: '0',
+    resize: 'none',
+    overflow: 'hidden',
   } satisfies Partial<CSSStyleDeclaration>);
   textarea.setAttribute('autocorrect', 'off');
   textarea.setAttribute('autocapitalize', 'off');
   textarea.setAttribute('spellcheck', 'false');
   container.appendChild(textarea);
+  const theme = options.theme ?? defaultTheme;
+  const preedit = new PreeditOverlay(textarea, {
+    color: theme.foreground,
+    background: theme.background,
+    font: renderer.fontCss,
+    lineHeight: renderer.cellHeight,
+  });
+  container.appendChild(preedit.element);
   parent.appendChild(container);
 
   const disposers: Array<() => void> = [];
@@ -105,48 +120,64 @@ export async function open(
     disposers.push(() => el.removeEventListener(type, fn as EventListener, opts));
   };
 
-  on(textarea, 'keydown', (e) => {
-    // Copy/paste shortcuts act on librio's selection, since there is no
-    // DOM selection over a canvas: cmd+c (mac) / ctrl+shift+c, and
-    // ctrl+shift+v (cmd+v arrives via the paste event).
-    const isCopy =
-      (e.metaKey && !e.ctrlKey && e.key === 'c') ||
-      (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c');
-    if (isCopy) {
-      const text = terminal.getSelection();
-      if (text) {
-        void navigator.clipboard?.writeText(text).catch(() => {});
-        e.preventDefault();
-        return;
-      }
-    }
-    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'v') {
-      void navigator.clipboard
-        ?.readText()
-        .then((text) => text && terminal.paste(text))
-        .catch(() => {});
-      e.preventDefault();
-      return;
-    }
-    userTyping = true;
-    try {
-      if (handleKeyboardEvent(terminal, e)) e.preventDefault();
-    } finally {
-      userTyping = false;
-    }
-  });
-  on(textarea, 'keyup', (e) => {
-    handleKeyboardEvent(terminal, e);
-  });
-  on(textarea, 'paste', (e) => {
-    const text = e.clipboardData?.getData('text');
-    if (text) {
-      // A paste is bulk output we cannot predict; drop the current epoch.
-      predictions?.flush();
-      terminal.paste(text);
-    }
-    e.preventDefault();
-  });
+  const input = attachInput(
+    textarea,
+    {
+      key(e) {
+        if (e.type === 'keyup') {
+          handleKeyboardEvent(terminal, e);
+          return false;
+        }
+        // Copy/paste shortcuts act on librio's selection, since there is no
+        // DOM selection over a canvas: cmd+c (mac) / ctrl+shift+c, and
+        // ctrl+shift+v (cmd+v arrives via the paste event).
+        const isCopy =
+          (e.metaKey && !e.ctrlKey && e.key === 'c') ||
+          (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c');
+        if (isCopy) {
+          const text = terminal.getSelection();
+          if (text) {
+            void navigator.clipboard?.writeText(text).catch(() => {});
+            return true;
+          }
+        }
+        if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'v') {
+          void navigator.clipboard
+            ?.readText()
+            .then((text) => text && terminal.paste(text))
+            .catch(() => {});
+          return true;
+        }
+        userTyping = true;
+        try {
+          return handleKeyboardEvent(terminal, e);
+        } finally {
+          userTyping = false;
+        }
+      },
+      text(data) {
+        // IME commits and text the key path left to the browser.
+        userTyping = true;
+        try {
+          terminal.input(data);
+        } finally {
+          userTyping = false;
+        }
+      },
+      paste(data) {
+        // A paste is bulk output we cannot predict; drop the current epoch.
+        predictions?.flush();
+        terminal.paste(data);
+      },
+    },
+    {
+      preedit(text) {
+        preedit.place(renderer.cursorRect());
+        preedit.show(text);
+      },
+    },
+  );
+  disposers.push(() => input.dispose());
 
   // OSC 52 writes from programs go to the system clipboard when allowed.
   terminal.onClipboardWrite((text) => {

@@ -146,6 +146,11 @@ export class CanvasRenderer {
 
   private lastSnap: Snapshot | undefined;
 
+  /** CSS font shorthand of the regular face (IME preedit overlay). */
+  get fontCss(): string {
+    return this.font();
+  }
+
   /** All layout runs in CSS px; the context transform carries the dpr. */
   private font(flags = 0): string {
     const italic = flags & STYLE_ITALIC ? 'italic ' : '';

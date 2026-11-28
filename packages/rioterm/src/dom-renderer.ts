@@ -45,6 +45,9 @@ export class DOMRenderer {
   private hoverDirtyRows = new Set<number>();
   private raf = 0;
   private sub: { dispose(): void };
+  /** CSS font shorthand of the regular face (IME preedit overlay). */
+  readonly fontCss: string;
+  private cursorAt = { line: 0, col: 0 };
 
   constructor(term: RenderSource, options: DOMRendererOptions = {}) {
     this.term = term;
@@ -55,6 +58,7 @@ export class DOMRenderer {
       'ui-monospace, "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace';
     const fontSize = options.fontSize ?? 14;
     const lineHeight = options.lineHeight ?? 1.3;
+    this.fontCss = `${fontSize}px ${fontFamily}`;
 
     this.element = document.createElement('div');
     Object.assign(this.element.style, {
@@ -188,6 +192,7 @@ export class DOMRenderer {
     }
     this.hoverDirtyRows.clear();
     this.prevCursorRow = snap.cursorLine;
+    this.cursorAt = { line: snap.cursorLine, col: snap.cursorCol };
     this.prevSelRows = selRows;
 
     if (snap.cursorVisible && snap.displayOffset === 0) {
@@ -197,6 +202,12 @@ export class DOMRenderer {
     } else {
       this.cursorEl.style.display = 'none';
     }
+  }
+
+  /** Cursor cell in CSS px relative to the element (IME placement). */
+  cursorRect(): { x: number; y: number; width: number; height: number } {
+    const { line, col } = this.cursorAt;
+    return { x: col * this.cellWidth, y: line * this.cellHeight, width: this.cellWidth, height: this.cellHeight };
   }
 
   private inSelection(snap: Snapshot, row: number, col: number): boolean {
