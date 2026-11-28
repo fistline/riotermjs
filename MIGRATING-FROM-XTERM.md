@@ -81,6 +81,13 @@ dimensions, custom layout), pass `fit: false` and call
 Options that carry over by name: `cols`, `rows`, `scrollback`, `fontSize`,
 `fontFamily`, `lineHeight`, `cursorStyle`, `theme`, `convertEol`.
 
+Canvas renderer options with xterm.js names: `fontWeight`, `fontWeightBold`,
+`letterSpacing`, `allowTransparency`, `cursorInactiveStyle` (plus `'dim'`).
+`mountRemote()` adds `macOptionIsMeta`, `macOptionClickForcesSelection` and
+`fastScrollModifier`; its handle's `setOptions()` changes these and the
+pointer options (`wordSeparators`, `copyOnSelect`, `linkModifier`, …) on an
+open view, as `term.options.x = …` does.
+
 ## Addon mapping
 
 | xterm.js addon | rioterm |

@@ -22,6 +22,10 @@ import type { Overlay, OverlaySource } from './overlay.js';
 import { ColorResolver, defaultTheme, themeExtra, type Theme } from './theme.js';
 
 export type CursorStyle = 'block' | 'bar' | 'underline';
+/** Cursor while the view does not have focus. 'dim' = the focused shape at half strength. */
+export type InactiveCursorStyle = CursorStyle | 'outline' | 'none' | 'dim';
+/** CSS font-weight: 'normal' | 'bold' | 100..900. */
+export type FontWeight = 'normal' | 'bold' | number;
 
 export interface CanvasRendererOptions {
   fontFamily?: string;
@@ -30,9 +34,25 @@ export interface CanvasRendererOptions {
   theme?: Theme;
   cursorStyle?: CursorStyle;
   /** Cursor while the view does not have focus. Default 'outline'. */
-  cursorInactiveStyle?: CursorStyle | 'outline' | 'none';
+  cursorInactiveStyle?: InactiveCursorStyle;
   /** Blink the cursor locally (no terminal traffic), only while focused. Default false. */
   cursorBlink?: boolean;
+  /** Weight of regular text. Default 'normal'. */
+  fontWeight?: FontWeight;
+  /** Weight of bold (SGR 1) text. Default 'bold'. */
+  fontWeightBold?: FontWeight;
+  /**
+   * Extra CSS px between cells (may be negative). The cell is the measured
+   * advance plus this, rounded up to a whole pixel; glyph runs snap to it.
+   * Default 0.
+   */
+  letterSpacing?: number;
+  /**
+   * Paint on transparent canvases: a theme colour with alpha (rgba, #rrggbbaa)
+   * lets what is behind the view show through. Off, the canvases are opaque
+   * (cheaper to composite). Default false.
+   */
+  allowTransparency?: boolean;
   /**
    * How glyphs reach the canvas.
    *  - 'runs' (default): consecutive primary-font glyphs of one style are
@@ -78,6 +98,12 @@ export interface HoverRange {
 }
 
 const BLINK_MS = 530;
+
+/** What setOptions() may change after construction. */
+export type CanvasLiveOptions = Pick<
+  CanvasRendererOptions,
+  'cursorStyle' | 'cursorInactiveStyle' | 'cursorBlink' | 'fontWeight' | 'fontWeightBold' | 'letterSpacing' | 'allowTransparency'
+>;
 
 type ResolvedOptions = Required<Omit<CanvasRendererOptions, 'onPaint'>> & Pick<CanvasRendererOptions, 'onPaint'>;
 
@@ -148,6 +174,10 @@ export class CanvasRenderer {
       cursorStyle: options.cursorStyle ?? 'block',
       cursorInactiveStyle: options.cursorInactiveStyle ?? 'outline',
       cursorBlink: options.cursorBlink ?? false,
+      fontWeight: options.fontWeight ?? 'normal',
+      fontWeightBold: options.fontWeightBold ?? 'bold',
+      letterSpacing: finiteOr(options.letterSpacing, 0),
+      allowTransparency: options.allowTransparency ?? false,
       glyphCache: options.glyphCache ?? 'runs',
       bandRows: Math.max(0, Math.floor(options.bandRows ?? 10)),
       onPaint: options.onPaint,
@@ -175,7 +205,7 @@ export class CanvasRenderer {
     const probe = this.ctx;
     probe.font = this.font();
     const metrics = probe.measureText('W');
-    this.cellWidth = Math.ceil(metrics.width);
+    this.cellWidth = Math.max(1, Math.ceil(metrics.width + this.opts.letterSpacing));
     this.cellHeight = Math.ceil(this.opts.fontSize * this.opts.lineHeight);
     this.baseline = Math.round(
       (this.cellHeight + metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2,
@@ -284,6 +314,64 @@ export class CanvasRenderer {
     this.remeasure();
   }
 
+  /**
+   * Change rendering options of a live view (a profile edited while the view
+   * is open). Weight and spacing re-measure the cell (the caller re-fits, as
+   * after setFont); transparency rebuilds the canvases (a 2D context's alpha
+   * is fixed when it is created); cursor options repaint.
+   */
+  setOptions(next: CanvasLiveOptions): void {
+    const o = this.opts;
+    let metrics = false;
+    let repaint = false;
+    if (next.cursorStyle !== undefined && next.cursorStyle !== o.cursorStyle) {
+      o.cursorStyle = next.cursorStyle;
+      repaint = true;
+    }
+    if (next.cursorInactiveStyle !== undefined && next.cursorInactiveStyle !== o.cursorInactiveStyle) {
+      o.cursorInactiveStyle = next.cursorInactiveStyle;
+      repaint = true;
+    }
+    if (next.cursorBlink !== undefined && next.cursorBlink !== o.cursorBlink) {
+      o.cursorBlink = next.cursorBlink;
+      this.syncBlink();
+      repaint = true;
+    }
+    if (next.fontWeight !== undefined && next.fontWeight !== o.fontWeight) {
+      o.fontWeight = next.fontWeight;
+      metrics = true;
+    }
+    if (next.fontWeightBold !== undefined && next.fontWeightBold !== o.fontWeightBold) {
+      o.fontWeightBold = next.fontWeightBold;
+      metrics = true;
+    }
+    if (next.letterSpacing !== undefined && finiteOr(next.letterSpacing, 0) !== o.letterSpacing) {
+      o.letterSpacing = finiteOr(next.letterSpacing, 0);
+      metrics = true;
+    }
+    if (next.allowTransparency !== undefined && next.allowTransparency !== o.allowTransparency) {
+      o.allowTransparency = next.allowTransparency;
+      for (const band of this.bands.splice(0)) band.canvas.remove();
+      this.addBand();
+      this.ctx = this.bands[0].ctx;
+      this.resizeCanvas();
+      metrics = true;
+    }
+    if (metrics) {
+      this.remeasure();
+      return;
+    }
+    if (repaint) {
+      this.fullRepaint = true;
+      this.schedule();
+    }
+  }
+
+  /** Current value of a live option. */
+  option<K extends keyof CanvasLiveOptions>(key: K): Required<CanvasLiveOptions>[K] {
+    return this.opts[key] as Required<CanvasLiveOptions>[K];
+  }
+
   /** Focus decides the cursor style (active vs inactive) and blinking. */
   setFocused(focused: boolean): void {
     if (focused === this.focused) return;
@@ -367,14 +455,15 @@ export class CanvasRenderer {
   /** All layout runs in CSS px; the context transform carries the dpr. */
   private font(flags = 0, size = this.opts.fontSize): string {
     const italic = flags & STYLE_ITALIC ? 'italic ' : '';
-    const bold = flags & STYLE_BOLD ? 'bold ' : '';
-    return `${italic}${bold}${size}px ${this.opts.fontFamily}`;
+    const w = flags & STYLE_BOLD ? this.opts.fontWeightBold : this.opts.fontWeight;
+    const weight = w === 'normal' || w === 400 ? '' : `${w} `;
+    return `${italic}${weight}${size}px ${this.opts.fontFamily}`;
   }
 
   private addBand(): Band {
     const canvas = document.createElement('canvas');
     canvas.style.display = 'block';
-    const band: Band = { canvas, ctx: canvas.getContext('2d', { alpha: false })!, row: 0, rows: 0 };
+    const band: Band = { canvas, ctx: canvas.getContext('2d', { alpha: this.opts.allowTransparency })!, row: 0, rows: 0 };
     this.bands.push(band);
     this.element.appendChild(canvas);
     return band;
@@ -618,6 +707,9 @@ export class CanvasRenderer {
       ctx.clip();
     }
 
+    // A translucent background would pile up over the previous paint.
+    if (this.opts.allowTransparency) ctx.clearRect(0, y, snap.cols * cw, ch);
+
     // Background pass, merging equal-color runs.
     let runStart = 0;
     let runColor = '';
@@ -800,10 +892,33 @@ export class CanvasRenderer {
     // A block or underline over a wide glyph covers both of its cells.
     const isWide = ((word >>> 21) & 0b11) === WIDE_WIDE;
     const cursorW = isWide ? cw * 2 : cw;
-    const style = this.focused
-      ? (snap.cursorShape ?? this.opts.cursorStyle)
-      : this.opts.cursorInactiveStyle;
+    const active = snap.cursorShape ?? this.opts.cursorStyle;
+    let style = this.focused ? active : this.opts.cursorInactiveStyle;
+    if (style === 'dim') {
+      style = active;
+      ctx.globalAlpha = 0.5;
+    }
     ctx.fillStyle = this.opts.theme.cursor;
+    try {
+      this.paintCursor(style, snap, ctx, x, y, cw, ch, cursorW, word, idx, isWide);
+    } finally {
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  private paintCursor(
+    style: InactiveCursorStyle,
+    snap: Snapshot,
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    cw: number,
+    ch: number,
+    cursorW: number,
+    word: number,
+    idx: number,
+    isWide: boolean,
+  ): void {
     switch (style) {
       case 'none':
         return;
@@ -849,4 +964,8 @@ export class CanvasRenderer {
     this.atlas?.clear();
     this.element.remove();
   }
+}
+
+function finiteOr(v: number | undefined, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }

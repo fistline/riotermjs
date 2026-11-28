@@ -23,6 +23,8 @@ export class RecordingContext {
   textBaseline = 'alphabetic';
   imageSmoothingEnabled = true;
   letterSpacing = '0px';
+  /** The attributes getContext() was first called with (alpha, …). */
+  attributes: CanvasRenderingContext2DSettings | undefined;
   /** Width measureText reports for any text (tests may override per text). */
   textWidth: (text: string) => number = () => 8.4;
 
@@ -78,10 +80,11 @@ export function installRecordingContext(): RecordingContext {
   const log: DrawCall[] = [];
   const shared = new RecordingContext(log);
   const contexts = new WeakMap<HTMLCanvasElement, RecordingContext>();
-  HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement) {
+  HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, _type: string, attributes?: CanvasRenderingContext2DSettings) {
     let ctx = contexts.get(this);
     if (!ctx) {
       ctx = new RecordingContext(log, this);
+      ctx.attributes = attributes;
       ctx.textWidth = (t) => shared.textWidth(t);
       contexts.set(this, ctx);
     }

@@ -276,6 +276,11 @@ export class RemoteScreen implements RenderSource {
     this.detectUrls = options.detectUrls ?? true;
   }
 
+  /** Characters that end a word for double-click / right-click selection. */
+  setWordSeparators(separators: string): void {
+    this.separators = separators;
+  }
+
   // ---- events
 
   onUpdate(fn: () => void): Disposable {

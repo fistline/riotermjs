@@ -14,7 +14,7 @@
 // happen: this module never touches the clipboard or opens windows.
 
 import { A11yMirror, type A11yMirrorOptions } from './a11y.js';
-import { CanvasRenderer, type CanvasRendererOptions } from './canvas.js';
+import { CanvasRenderer, type CanvasLiveOptions, type CanvasRendererOptions } from './canvas.js';
 import { attachInput, PreeditOverlay } from './input.js';
 import {
   RemoteScreen,
@@ -30,6 +30,8 @@ import {
 import { defaultTheme, themeExtra, type Theme } from './theme.js';
 
 export type LinkModifier = 'none' | 'ctrl' | 'meta' | 'alt' | 'shift' | 'mod';
+/** Modifier that turns the wheel into fast scrolling. */
+export type FastScrollModifier = 'alt' | 'ctrl' | 'shift' | 'meta';
 
 export interface MountRemoteOptions extends CanvasRendererOptions {
   role?: 'owner' | 'observer';
@@ -65,9 +67,23 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   rightClickSelectsWord?: boolean;
   /** Typing, pasting or IME commit returns a scrolled view to the bottom. Default true. */
   scrollOnInput?: boolean;
-  /** Wheel multiplier. Default 1; with Alt held, fastScrollSensitivity (default 5). */
+  /** Wheel multiplier. Default 1; with fastScrollModifier held, fastScrollSensitivity (default 5). */
   scrollSensitivity?: number;
   fastScrollSensitivity?: number;
+  /** Default 'alt'. */
+  fastScrollModifier?: FastScrollModifier;
+  /**
+   * macOS: Option+key is Meta (the key's own character with alt, which the VT
+   * sends as ESC-prefixed) instead of the character the layout composes
+   * (Option+f = ƒ, sent as text). Default false, as in xterm.js. Elsewhere
+   * Alt is always Meta.
+   */
+  macOptionIsMeta?: boolean;
+  /**
+   * macOS: Option+click selects text even while the program has mouse
+   * tracking on (Shift does on every platform). Default false.
+   */
+  macOptionClickForcesSelection?: boolean;
   /** Show a scrollbar over the scrollback. Default true. */
   scrollbar?: boolean;
   /** Off-screen text mirror of the visible rows for screen readers. Default false. */
@@ -85,6 +101,21 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   autoFocus?: boolean;
 }
 
+/** Options setOptions() changes on a live view (a profile edited while it is open). */
+export type RemoteLiveOptions = CanvasLiveOptions &
+  Pick<
+    MountRemoteOptions,
+    | 'wordSeparators'
+    | 'rightClickSelectsWord'
+    | 'copyOnSelect'
+    | 'scrollSensitivity'
+    | 'fastScrollSensitivity'
+    | 'fastScrollModifier'
+    | 'linkModifier'
+    | 'macOptionIsMeta'
+    | 'macOptionClickForcesSelection'
+  >;
+
 export interface RemoteHandle {
   screen: RemoteScreen;
   renderer: CanvasRenderer;
@@ -99,6 +130,8 @@ export interface RemoteHandle {
   setTheme(theme: Theme): void;
   /** Host font; the owner re-fits its grid. */
   setFont(font: { fontFamily?: string; fontSize?: number; lineHeight?: number }): void;
+  /** Change pointer, keyboard, cursor and glyph options in place (no remount, no snapshot). Undefined keys stay. */
+  setOptions(next: RemoteLiveOptions): void;
   /** Paint search hits found by the VT. */
   setSearchMatches(matches: SearchMatch[], active?: number): void;
   setActiveMatch(index: number, scroll?: boolean): void;
@@ -151,10 +184,30 @@ function modifierHeld(m: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'sh
   }
 }
 
+/** Physical key -> the character it types without modifiers (US positions), for Option-as-Meta. */
+function baseKey(e: KeyboardEvent): string | undefined {
+  const code = e.code ?? '';
+  let m = /^Key([A-Z])$/.exec(code);
+  if (m) return e.shiftKey ? m[1] : m[1].toLowerCase();
+  m = /^Digit([0-9])$/.exec(code);
+  if (m) return m[1];
+  const punct: Record<string, string> = {
+    Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\', Semicolon: ';',
+    Quote: "'", Backquote: '`', Comma: ',', Period: '.', Slash: '/', Space: ' ',
+  };
+  return punct[code];
+}
+
+function fastHeld(e: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>, which: FastScrollModifier): boolean {
+  return which === 'ctrl' ? e.ctrlKey : which === 'meta' ? e.metaKey : which === 'shift' ? e.shiftKey : e.altKey;
+}
+
 const isCopyShortcut = (e: KeyboardEvent) =>
   (e.metaKey && !e.ctrlKey && e.key === 'c') || (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c');
 
-export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {}): RemoteHandle {
+export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOptions = {}): RemoteHandle {
+  // A copy: setOptions() changes it, and handlers read it when they run.
+  const options: MountRemoteOptions = { ...mountOptions };
   const role = options.role ?? 'owner';
   const owner = role === 'owner';
   const send = (e: WireInput) => {
@@ -240,7 +293,13 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
           // Browser shortcuts (cmd+v arrives as a paste event).
           if (e.metaKey) return false;
           if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'v') return false;
-          if ([...e.key].length === 1 && !e.ctrlKey && !e.altKey) {
+          const macOption = e.altKey && !e.ctrlKey && isMac();
+          if (macOption && options.macOptionIsMeta) {
+            // Option as Meta: the key's own character, with alt (the VT sends ESC + it).
+            const k = baseKey(e) ?? e.key;
+            send({ type: 'key', key: k, code: e.code, mods: modsOf(e), action: e.repeat ? 'repeat' : 'press' });
+          } else if ([...e.key].length === 1 && !e.ctrlKey && (!e.altKey || macOption)) {
+            // macOS Option composes a character (Option+f = ƒ): that character is the input.
             send({ type: 'text', data: e.key });
           } else {
             send({ type: 'key', key: e.key, code: e.code, mods: modsOf(e), action: e.repeat ? 'repeat' : 'press' });
@@ -296,9 +355,12 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
 
   // ---- pointer: selection, program mouse, links
 
-  const linkModifier = options.linkModifier ?? 'none';
-  /** The program owns the pointer when it enabled mouse tracking (shift overrides). Owner only. */
-  const programOwns = (e: Pick<MouseEvent, 'shiftKey'>) => owner && screen.modes.mouse !== 'none' && !e.shiftKey;
+  const linkModifier = () => options.linkModifier ?? 'none';
+  /** Option forces a selection over program mouse tracking (macOS, opt-in). */
+  const optionForces = (e: Pick<MouseEvent, 'altKey'>) => !!options.macOptionClickForcesSelection && e.altKey && isMac();
+  /** The program owns the pointer when it enabled mouse tracking (shift — or a forcing Option — overrides). Owner only. */
+  const programOwns = (e: Pick<MouseEvent, 'shiftKey' | 'altKey'>) =>
+    owner && screen.modes.mouse !== 'none' && !e.shiftKey && !optionForces(e);
   /** Button held while the program owns the pointer (null: none). */
   let pressed: MouseButton | null = null;
   /** A press went to the program: its release (and drag) do too, even without a button name. */
@@ -320,7 +382,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
     if (at && options.onLink && !selecting && !programOwns(mods)) {
       const { col, row } = renderer.cellAt(at.x, at.y);
       const hit = screen.linkAt(row, col);
-      if (hit && modifierHeld(mods, linkModifier)) link = hit;
+      if (hit && modifierHeld(mods, linkModifier())) link = hit;
     }
     renderer.setHoverLink(link ? { line: link.line, startCol: link.startCol, endLine: link.endLine, endCol: link.endCol } : null);
     container.style.cursor = link ? 'pointer' : '';
@@ -356,7 +418,9 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
     }
     // A plain press clears the old selection; a new one starts on the first move.
     screen.clearSelection();
-    pending = { rowId: screen.rowIdAt(row), col, kind: e.altKey ? 'block' : 'simple' };
+    // Alt drags a block — unless it is Option forcing a plain selection over mouse tracking.
+    const forced = screen.modes.mouse !== 'none' && optionForces(e);
+    pending = { rowId: screen.rowIdAt(row), col, kind: e.altKey && !forced ? 'block' : 'simple' };
     selecting = true;
     moved = false;
   });
@@ -413,7 +477,7 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
       // A click, not a drag: activate the link under it.
       const { col, row } = renderer.cellAt(e.clientX, e.clientY);
       const link = screen.linkAt(row, col);
-      if (link && options.onLink && modifierHeld(e, linkModifier)) options.onLink(link.uri, { kind: link.kind, text: link.text, event: e });
+      if (link && options.onLink && modifierHeld(e, linkModifier())) options.onLink(link.uri, { kind: link.kind, text: link.text, event: e });
       return;
     }
     if (options.copyOnSelect) copy();
@@ -445,7 +509,8 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
     'wheel',
     (e) => {
       e.preventDefault();
-      const sens = e.altKey ? (options.fastScrollSensitivity ?? 5) : (options.scrollSensitivity ?? 1);
+      const fast = fastHeld(e, options.fastScrollModifier ?? 'alt');
+      const sens = fast ? (options.fastScrollSensitivity ?? 5) : (options.scrollSensitivity ?? 1);
       const lines =
         e.deltaMode === WheelEvent.DOM_DELTA_LINE
           ? -e.deltaY
@@ -547,16 +612,26 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
   // ---- sizing: owner fits the grid, observer scales the shared grid
 
   let lastScale = -1;
+  /** The parent's content box: its client size less its padding (a host pads the view with CSS). */
+  const contentBox = () => {
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(parent) : undefined;
+    const px = (v: string | undefined) => parseFloat(v ?? '') || 0;
+    return {
+      width: Math.max(0, parent.clientWidth - px(cs?.paddingLeft) - px(cs?.paddingRight)),
+      height: Math.max(0, parent.clientHeight - px(cs?.paddingTop) - px(cs?.paddingBottom)),
+    };
+  };
   const fitBox = () => {
+    const box = contentBox();
     if (owner) {
-      renderer.fit(parent.clientWidth, parent.clientHeight);
+      renderer.fit(box.width, box.height);
       // The host moved or resized the view: the caret moved on screen.
       preedit?.follow(renderer.cursorRect(), true);
       return;
     }
     const w = screen.options.cols * renderer.cellWidth;
     const h = screen.options.rows * renderer.cellHeight;
-    const scale = Math.min(1, parent.clientWidth / w || 1, parent.clientHeight / h || 1);
+    const scale = Math.min(1, box.width / w || 1, box.height / h || 1);
     if (scale === lastScale) return;
     lastScale = scale;
     Object.assign(renderer.element.style, { transformOrigin: '0 0', transform: `scale(${scale})` });
@@ -635,6 +710,24 @@ export function mountRemote(parent: HTMLElement, options: MountRemoteOptions = {
       preedit?.setStyle({ font: renderer.fontCss, lineHeight: renderer.cellHeight });
       lastScale = -1;
       fitBox();
+    },
+    setOptions(next) {
+      const defined = Object.fromEntries(Object.entries(next).filter(([, v]) => v !== undefined)) as RemoteLiveOptions;
+      const {
+        cursorStyle, cursorInactiveStyle, cursorBlink, fontWeight, fontWeightBold, letterSpacing, allowTransparency,
+        ...view
+      } = defined;
+      Object.assign(options, view);
+      if (view.wordSeparators !== undefined) screen.setWordSeparators(view.wordSeparators);
+      const metricsBefore = `${renderer.cellWidth}x${renderer.cellHeight}`;
+      renderer.setOptions({ cursorStyle, cursorInactiveStyle, cursorBlink, fontWeight, fontWeightBold, letterSpacing, allowTransparency });
+      if (`${renderer.cellWidth}x${renderer.cellHeight}` !== metricsBefore) {
+        // The cell changed size: re-fit (owner) or re-scale (observer), as setFont does.
+        preedit?.setStyle({ font: renderer.fontCss, lineHeight: renderer.cellHeight });
+        lastScale = -1;
+        fitBox();
+      }
+      if (view.linkModifier !== undefined && lastPointer) updateHover(lastPointer, lastMods);
     },
     setSearchMatches: (matches, active) => screen.setSearchMatches(matches, active),
     setActiveMatch: (index, scroll) => screen.setActiveMatch(index, scroll),
