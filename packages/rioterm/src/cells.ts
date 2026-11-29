@@ -64,6 +64,8 @@ export interface Snapshot {
   dirtyRows: boolean[];
   /** Cursor shape the program asked for (DECSCUSR); renderers fall back to their option. */
   cursorShape?: 'block' | 'bar' | 'underline';
+  /** The cursor blinks, as the VT resolved it (wire v2); renderers fall back to their option. */
+  cursorBlinking?: boolean;
   /**
    * The cursor row is inside the viewport (cursorLine is a viewport row).
    * Sources whose viewport can scroll while the cursor stays visible set

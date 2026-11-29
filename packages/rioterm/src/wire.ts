@@ -1,4 +1,4 @@
-// Terminal screen wire format v1: the frames a VT running elsewhere sends
+// Terminal screen wire format v2: the frames a VT running elsewhere sends
 // to its views. The binary layout is normative (moum-ops
 // core/terminal-vt/WIRE.md, reference implementation `src/wire.rs`);
 // JSON with the same field names is the debug/test form. Nothing of v0
@@ -14,8 +14,13 @@ export const RUN_DIM = 16;
 export const RUN_STRIKE = 32;
 export const RUN_HIDDEN = 64;
 
-/** Version byte of the binary layout this module reads and writes. */
-export const WIRE_VERSION = 1;
+/**
+ * Version byte of the binary layout this module reads and writes. v2 (moum-ops W13):
+ * the cursor bits byte carries bit 4 = the cursor blinks (the VT's resolved state —
+ * the program's DECSCUSR over the user default). A v1 frame is refused (version error):
+ * WIRE.md has no "ignore reserved bits" rule, so any layout change bumps the version.
+ */
+export const WIRE_VERSION = 2;
 
 export interface WireRun {
   /** First column. */
@@ -64,6 +69,8 @@ export interface WireCursor {
   col: number;
   visible: boolean;
   shape: WireCursorShape;
+  /** The cursor blinks (v2 bit 4). Decoded frames always carry it; omitted = false when encoding. */
+  blinking?: boolean;
 }
 
 export type WireMouseMode = 'none' | 'x10' | 'click' | 'drag' | 'motion';
@@ -213,7 +220,13 @@ function decodeBinary(bytes: Uint8Array): WireFrame {
   const row = r.u16();
   const col = r.u16();
   const bits = r.byte();
-  const cursor: WireCursor = { row, col, visible: (bits & 1) !== 0, shape: SHAPES[(bits >> 1) & 3] ?? 'block' };
+  const cursor: WireCursor = {
+    row,
+    col,
+    visible: (bits & 1) !== 0,
+    shape: SHAPES[(bits >> 1) & 3] ?? 'block',
+    blinking: (bits & 16) !== 0,
+  };
   const altScreen = (bits & 8) !== 0;
   const mb = r.varint();
   const modes: WireModes = {
@@ -306,6 +319,7 @@ function checkObject(frame: WireFrame): WireFrame {
   }
   const c = frame.cursor;
   if (!c || !isNum(c.row) || !isNum(c.col) || !SHAPES.includes(c.shape)) throw new WireError('bad cursor');
+  if (c.blinking !== undefined && typeof c.blinking !== 'boolean') throw new WireError('bad cursor');
   if (!frame.modes || !MOUSE.includes(frame.modes.mouse)) throw new WireError('bad modes');
   if (!Array.isArray(frame.lines)) throw new WireError('bad lines');
   for (const line of frame.lines) {
@@ -409,7 +423,9 @@ export function encodeFrame(frame: WireFrame): Uint8Array {
   w.varint(f.scrollbackLen);
   w.varint(f.cursor.row);
   w.varint(f.cursor.col);
-  w.byte((f.cursor.visible ? 1 : 0) | (SHAPES.indexOf(f.cursor.shape) << 1) | (f.altScreen ? 8 : 0));
+  w.byte(
+    (f.cursor.visible ? 1 : 0) | (SHAPES.indexOf(f.cursor.shape) << 1) | (f.altScreen ? 8 : 0) | (f.cursor.blinking ? 16 : 0),
+  );
   w.varint(
     MOUSE.indexOf(f.modes.mouse) |
       (f.modes.wheelToProgram ? 8 : 0) |

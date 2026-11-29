@@ -5,7 +5,7 @@ import type { WireFrame, WireLine } from '../src/wire.js';
 export type LooseLine = Omit<WireLine, 'id'> & { id?: number };
 export type LooseFrame = Partial<Omit<WireFrame, 'lines'>> & { lines?: LooseLine[] };
 
-export const cursorAt = (row = 0, col = 0) => ({ row, col, visible: true, shape: 'block' as const });
+export const cursorAt = (row = 0, col = 0) => ({ row, col, visible: true, shape: 'block' as const, blinking: false });
 export const NO_MODES = { mouse: 'none', wheelToProgram: false, bracketedPaste: false, focusEvents: false } as const;
 
 /** A v1 frame; line ids default to topId + y (rows answers: give ids). */

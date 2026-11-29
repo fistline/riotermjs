@@ -1,4 +1,4 @@
-// Wire v1 codec against the reference encoder's golden pair (moum-ops
+// Wire v2 codec against the reference encoder's golden pair (moum-ops
 // core/terminal-vt/tests/fixtures/wire): the .bin decodes to exactly the
 // .json, every failure mode of WIRE.md is a WireError, and encodeFrame is
 // the byte-exact inverse.
@@ -6,14 +6,14 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
-import { WireError, decodeFrame, encodeFrame, runCells, type WireFrame } from '../src/wire.js';
+import { WIRE_VERSION, WireError, decodeFrame, encodeFrame, runCells, type WireFrame } from '../src/wire.js';
 import { cursorAt, wireFrame } from './wire-frames.js';
 
 const fixture = (name: string) => new URL(`./fixtures/wire/${name}`, import.meta.url);
 const bin = new Uint8Array(readFileSync(fixture('rich-snapshot.bin')));
 const json = JSON.parse(readFileSync(fixture('rich-snapshot.json'), 'utf8')) as WireFrame;
 
-describe('decodeFrame (binary v1)', () => {
+describe('decodeFrame (binary v2)', () => {
   it('decodes the golden snapshot to exactly the golden JSON (omitted fields stay omitted)', () => {
     expect(decodeFrame(bin)).toStrictEqual(json);
     // ArrayBuffer and a view into a larger buffer read the same bytes.
@@ -30,9 +30,13 @@ describe('decodeFrame (binary v1)', () => {
   });
 
   it('rejects an unknown version or kind, and trailing bytes', () => {
-    const v2 = bin.slice();
-    v2[0] = 2;
-    expect(() => decodeFrame(v2)).toThrow(/version 2/);
+    // v1 (no blink bit) is refused, not read as v2: WIRE.md has no "ignore reserved bits" rule.
+    const v1 = bin.slice();
+    v1[0] = 1;
+    expect(() => decodeFrame(v1)).toThrow(/version 1/);
+    const v3 = bin.slice();
+    v3[0] = 3;
+    expect(() => decodeFrame(v3)).toThrow(/version 3/);
     const k9 = bin.slice();
     k9[1] = 9;
     expect(() => decodeFrame(k9)).toThrow(WireError);
@@ -43,7 +47,7 @@ describe('decodeFrame (binary v1)', () => {
   it('rejects invalid UTF-8 and a width > 2', () => {
     const one = (text: Uint8Array, widths?: number[]) => {
       // Snapshot header (24x6, no title, no links), one line, one run.
-      const head = [1, 1, 0, 0, 0, 24, 6, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1];
+      const head = [WIRE_VERSION, 1, 0, 0, 0, 24, 6, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1];
       const run = [0, widths ? 0x80 : 0, 0, 0, 0, text.length, ...text, ...(widths ?? [])];
       return new Uint8Array([...head, ...run]);
     };
@@ -134,5 +138,20 @@ describe('runCells', () => {
     ]);
     expect(runCells({ x: 0, text: 'ab' })).toEqual([['a', 1], ['b', 1]]);
     expect(runCells({ x: 0, text: 'ab', widths: [1] })).toBeUndefined();
+  });
+});
+
+describe('cursor bits (v2)', () => {
+  it('bit 4 is the blink state; the other bits keep their v1 meaning', () => {
+    for (const blinking of [false, true]) {
+      const f = wireFrame('snapshot', { cursor: { row: 1, col: 2, visible: true, shape: 'bar', blinking }, altScreen: true });
+      const bytes = encodeFrame(f);
+      const back = decodeFrame(bytes);
+      expect(back.cursor).toEqual({ row: 1, col: 2, visible: true, shape: 'bar', blinking });
+      expect(back.altScreen).toBe(true);
+    }
+    // An encoder input without `blinking` writes bit 4 clear.
+    const plain = wireFrame('snapshot', { cursor: { row: 0, col: 0, visible: true, shape: 'block' } });
+    expect(decodeFrame(encodeFrame(plain)).cursor.blinking).toBe(false);
   });
 });

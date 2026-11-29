@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { RUN_BOLD, RUN_DIM, RUN_HIDDEN, RUN_INVERSE, RUN_ITALIC, RUN_STRIKE, RUN_UNDERLINE, WireError, defaultTheme, renderStaticRows } from '../src/remote-entry.js';
+import { RUN_BOLD, RUN_DIM, RUN_HIDDEN, RUN_INVERSE, RUN_ITALIC, RUN_STRIKE, RUN_UNDERLINE, WIRE_VERSION, WireError, defaultTheme, renderStaticRows } from '../src/remote-entry.js';
 import { wireFrame } from './wire-frames.js';
 
 const bin = new Uint8Array(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures/wire/rich-snapshot.bin')));
@@ -99,7 +99,7 @@ describe('renderStaticRows', () => {
   });
 
   it('refuses frames that do not decode', () => {
-    expect(() => renderStaticRows(host(), new Uint8Array([1, 3, 0]))).toThrow(WireError);
+    expect(() => renderStaticRows(host(), new Uint8Array([WIRE_VERSION, 3, 0]))).toThrow(WireError);
     expect(parent.children).toHaveLength(0);
   });
 });

@@ -194,6 +194,20 @@ describe('cursor options', () => {
     expect(timer()).toBeUndefined();
   });
 
+  it('the frame’s blink state (wire v2) wins over the cursorBlink option, as the shape does', () => {
+    vi.useFakeTimers();
+    const { h, focus } = mount({ cursorBlink: false });
+    focus();
+    const timer = () => (h.renderer as unknown as { blinkTimer?: unknown }).blinkTimer;
+    h.apply(snapshot(['x', '', '', ''], { cursor: { row: 0, col: 0, visible: true, shape: 'block', blinking: true } }));
+    h.renderer.render();
+    expect(timer()).toBeDefined(); // the program asked for a blinking cursor
+    h.setOptions({ cursorBlink: true });
+    h.apply(wireFrame('damage', { seq: 2, cols: COLS, rows: ROWS, cursor: { row: 0, col: 0, visible: true, shape: 'block', blinking: false }, lines: [] }));
+    h.renderer.render();
+    expect(timer()).toBeUndefined(); // steady per the VT, whatever the option says
+  });
+
   it('the frame’s cursor shape wins over the local cursorStyle (the VT owns the shape)', () => {
     const { h, ctx, focus } = mount({ cursorStyle: 'bar' });
     h.apply(snapshot(['x', '', '', ''], { cursor: { row: 0, col: 0, visible: true, shape: 'underline' } }));

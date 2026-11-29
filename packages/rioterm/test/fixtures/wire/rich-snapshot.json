@@ -10,7 +10,8 @@
     "row": 4,
     "col": 4,
     "visible": true,
-    "shape": "block"
+    "shape": "block",
+    "blinking": true
   },
   "altScreen": false,
   "modes": {

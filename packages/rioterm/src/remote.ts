@@ -4,7 +4,7 @@
 // this class packs them into the same cell words the wasm core produces,
 // so CanvasRenderer and DOMRenderer draw them unchanged.
 //
-// Frames are wire v1 (./wire.ts). Rows are addressed by a stable absolute
+// Frames are wire v2 (./wire.ts). Rows are addressed by a stable absolute
 // row id that survives scrollback eviction, valid within one epoch; the
 // viewport is a window over row ids, and the
 // scrollback itself stays with the VT — this view keeps only the rows
@@ -555,6 +555,7 @@ export class RemoteScreen implements RenderSource {
       cursorVisible: this.cursor.visible && inView,
       cursorInView: inView,
       cursorShape: this.cursor.shape,
+      cursorBlinking: this.cursor.blinking ?? false,
       displayOffset: this.liveTop - top,
       altScreen: this.altScreen,
       selection: this.viewportSelection(),

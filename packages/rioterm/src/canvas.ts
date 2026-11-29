@@ -381,8 +381,15 @@ export class CanvasRenderer {
     this.schedule();
   }
 
+  /** The source's blink state (wire v2 cursor bit 4); undefined = the source has none → the option. */
+  private sourceBlink: boolean | undefined;
+  /** Blink when the source says so (the VT resolved DECSCUSR over the user default), else per the option. */
+  private get blinks(): boolean {
+    return this.sourceBlink ?? this.opts.cursorBlink;
+  }
+
   private syncBlink(): void {
-    const want = this.opts.cursorBlink && this.focused && !this.paused;
+    const want = this.blinks && this.focused && !this.paused;
     if (want && !this.blinkTimer) {
       this.blinkTimer = setInterval(() => {
         this.blinkOn = !this.blinkOn;
@@ -568,6 +575,10 @@ export class CanvasRenderer {
     const t0 = performance.now();
     const snap = this.term.snapshot();
     this.lastSnap = snap;
+    if (snap.cursorBlinking !== this.sourceBlink) {
+      this.sourceBlink = snap.cursorBlinking;
+      this.syncBlink();
+    }
     const last = this.bands[this.bands.length - 1];
     if (
       this.canvas.width !== Math.round(snap.cols * this.cellWidth * this.dpr) ||
@@ -598,7 +609,7 @@ export class CanvasRenderer {
 
     const inView = snap.cursorInView ?? snap.displayOffset === 0;
     const shown =
-      snap.cursorVisible && inView && (!this.opts.cursorBlink || !this.focused || this.blinkOn);
+      snap.cursorVisible && inView && (!this.blinks || !this.focused || this.blinkOn);
     const prev = this.prevCursor;
     const cursorMoved =
       !prev ||
@@ -637,7 +648,7 @@ export class CanvasRenderer {
     this.hoverDirty = false;
     this.prevHoverRows = hoverRows;
     // Moving the cursor restarts the blink in the visible phase.
-    if (cursorMoved && this.opts.cursorBlink && prev && (prev.line !== snap.cursorLine || prev.col !== snap.cursorCol)) {
+    if (cursorMoved && this.blinks && prev && (prev.line !== snap.cursorLine || prev.col !== snap.cursorCol)) {
       this.blinkOn = true;
     }
 
