@@ -545,6 +545,8 @@ describe('IME placement: the input textarea follows the cursor', () => {
   it('sits on the cursor cell before any composition starts, and moves with each damage frame', () => {
     const { h, container } = mount();
     const ta = container.querySelector('textarea')!;
+    // Host display-font fallbacks must not be inherited by the hidden IME input.
+    expect(ta.style.fontFamily).toBe('ui-sans-serif, system-ui, sans-serif');
     const cw = h.renderer.cellWidth;
     const ch = h.renderer.cellHeight;
     h.apply(snapshot(0, ['', '', '', '']));

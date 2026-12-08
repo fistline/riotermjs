@@ -269,6 +269,9 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     Object.assign(textarea.style, {
       position: 'absolute', left: '0', top: '0', width: '1px', height: '0', opacity: '0',
       padding: '0', border: '0', resize: 'none', overflow: 'hidden',
+      // The hidden IME input needs a caret, independent of the visible preedit's font.
+      // Inheriting the host's emoji font list delays native Hangul commits in WebKitGTK.
+      fontFamily: 'ui-sans-serif, system-ui, sans-serif',
     } satisfies Partial<CSSStyleDeclaration>);
     for (const a of ['autocorrect', 'autocapitalize']) textarea.setAttribute(a, 'off');
     textarea.setAttribute('spellcheck', 'false');
