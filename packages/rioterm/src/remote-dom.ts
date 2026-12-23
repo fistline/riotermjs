@@ -18,6 +18,7 @@ import { CanvasRenderer, type CanvasLiveOptions, type CanvasRendererOptions } fr
 import { attachInput, PreeditOverlay } from './input.js';
 import {
   RemoteScreen,
+  type Fold,
   type LinkHit,
   type Mods,
   type MouseButton,
@@ -59,11 +60,13 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   detectUrls?: boolean;
   /** Clipboard writes go here (copy shortcut, copyOnSelect, copySelection()). Without it nothing is copied. */
   onCopy?: (text: string, range: RowRange | null) => void;
+  /** A collapsed fold's line was clicked (setFolds): the host opens it. */
+  onFold?: (foldId: number, event: MouseEvent) => void;
   /** Copy when a mouse selection ends. Default false. */
   copyOnSelect?: boolean;
   /** Word separators for double-click selection. */
   wordSeparators?: string;
-  /** Right click selects the word under the pointer. Default false. */
+  /** Right click selects the word under the pointer, unless it lands in the selection. Default false. */
   rightClickSelectsWord?: boolean;
   /** Typing, pasting or IME commit returns a scrolled view to the bottom. Default true. */
   scrollOnInput?: boolean;
@@ -132,6 +135,8 @@ export interface RemoteHandle {
   setFont(font: { fontFamily?: string; fontSize?: number; lineHeight?: number }): void;
   /** Change pointer, keyboard, cursor and glyph options in place (no remount, no snapshot). Undefined keys stay. */
   setOptions(next: RemoteLiveOptions): void;
+  /** Rows to draw as one line each; see RemoteScreen.setFolds. */
+  setFolds(epoch: number, folds: Fold[]): void;
   /** Paint search hits found by the VT. */
   setSearchMatches(matches: SearchMatch[], active?: number): void;
   setActiveMatch(index: number, scroll?: boolean): void;
@@ -368,6 +373,11 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   /** The program owns the pointer when it enabled mouse tracking (shift — or a forcing Option — overrides). Owner only. */
   const programOwns = (e: Pick<MouseEvent, 'shiftKey' | 'altKey'>) =>
     owner && screen.modes.mouse !== 'none' && !e.shiftKey && !optionForces(e);
+  /**
+   * The screen line the program knows for a viewport line. Scrolled back, the
+   * view shows lines the program has not: motion past them is clamped.
+   */
+  const programRow = (row: number) => Math.min(screen.options.rows - 1, screen.liveLineAt(row) ?? 0);
   /** Button held while the program owns the pointer (null: none). */
   let pressed: MouseButton | null = null;
   /** A press went to the program: its release (and drag) do too, even without a button name. */
@@ -386,13 +396,14 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     mods: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>,
   ) => {
     let link: LinkHit | undefined;
+    const overFold = !!at && !!options.onFold && !selecting && !!screen.foldLineAt(renderer.cellAt(at.x, at.y).row);
     if (at && options.onLink && !selecting && !programOwns(mods)) {
       const { col, row } = renderer.cellAt(at.x, at.y);
       const hit = screen.linkAt(row, col);
       if (hit && modifierHeld(mods, linkModifier())) link = hit;
     }
     renderer.setHoverLink(link ? { line: link.line, startCol: link.startCol, endLine: link.endLine, endCol: link.endCol } : null);
-    container.style.cursor = link ? 'pointer' : '';
+    container.style.cursor = link || overFold ? 'pointer' : '';
   };
 
   on(container, 'mousedown', (e) => {
@@ -400,15 +411,16 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     (textarea ?? container).focus();
     e.preventDefault();
     const { col, row } = renderer.cellAt(e.clientX, e.clientY);
-    if (programOwns(e)) {
+    // A press on scrollback (a collapsed fold too) is the view's: the program has no such line.
+    if (programOwns(e) && screen.liveLineAt(row) !== undefined) {
       const button = buttonOf(e.button);
       programPress = true;
       pressed = button ?? null;
-      if (button) send({ type: 'mouse', action: { kind: 'press' }, button, col, row, mods: modsOf(e) });
+      if (button) send({ type: 'mouse', action: { kind: 'press' }, button, col, row: programRow(row), mods: modsOf(e) });
       return;
     }
     if (e.button === 2) {
-      if (options.rightClickSelectsWord) screen.selectionBegin(row, col, 'word');
+      if (options.rightClickSelectsWord && !screen.selectionContains(row, col)) screen.selectionBegin(row, col, 'word');
       return;
     }
     if (e.button !== 0) return;
@@ -445,7 +457,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       if (key === lastCell && !outside) return;
       lastCell = key;
       if (pending) {
-        screen.selectionBegin(pending.rowId - screen.rowIdAt(0), pending.col, pending.kind);
+        screen.selectionBeginAt(pending.rowId, pending.col, pending.kind);
         pending = null;
       }
       moved = true;
@@ -461,7 +473,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       const key = `${row}:${col}`;
       if (key === lastCell) return;
       lastCell = key;
-      send({ type: 'mouse', action: { kind: 'move' }, button: pressed ?? 'none', col, row, mods: modsOf(e) });
+      send({ type: 'mouse', action: { kind: 'move' }, button: pressed ?? 'none', col, row: programRow(row), mods: modsOf(e) });
     }
   });
 
@@ -471,7 +483,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       // X10 reports presses only.
       if (pressed && screen.modes.mouse !== 'x10' && screen.modes.mouse !== 'none') {
         const { col, row } = renderer.cellAt(e.clientX, e.clientY);
-        send({ type: 'mouse', action: { kind: 'release' }, button: pressed, col, row, mods: modsOf(e) });
+        send({ type: 'mouse', action: { kind: 'release' }, button: pressed, col, row: programRow(row), mods: modsOf(e) });
       }
       pressed = null;
       programPress = false;
@@ -483,6 +495,11 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     if (!moved) {
       // A click, not a drag: activate the link under it.
       const { col, row } = renderer.cellAt(e.clientX, e.clientY);
+      const fold = screen.foldLineAt(row);
+      if (fold) {
+        options.onFold?.(fold.id, e);
+        return;
+      }
       const link = screen.linkAt(row, col);
       if (link && options.onLink && modifierHeld(e, linkModifier())) options.onLink(link.uri, { kind: link.kind, text: link.text, event: e });
       return;
@@ -536,7 +553,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       // screen + 1007); the VT encodes either. Shift keeps the wheel local.
       if (owner && screen.modes.wheelToProgram && !e.shiftKey) {
         const { col, row } = renderer.cellAt(e.clientX, e.clientY);
-        send({ type: 'mouse', action: { kind: 'wheel', lines: whole }, button: 'none', col, row, mods: modsOf(e) });
+        send({ type: 'mouse', action: { kind: 'wheel', lines: whole }, button: 'none', col, row: programRow(row), mods: modsOf(e) });
       } else if (!screen.altScreen) {
         // The alternate screen has no scrollback: nothing to scroll.
         screen.scrollLines(whole);
@@ -552,12 +569,11 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   let lastBar = '';
   const updateScrollbar = () => {
     if (!track || !thumb) return;
-    const { oldestRowId, liveTopRowId, topRowId, rows } = screen.scrollRange();
-    const history = liveTopRowId - oldestRowId;
+    const { history, top: above, rows } = screen.scrollLinesRange();
     const height = container.clientHeight || rows * renderer.cellHeight;
     const show = !screen.altScreen && history > 0;
     const thumbH = Math.max(16, (height * rows) / (history + rows));
-    const top = history > 0 ? ((topRowId - oldestRowId) / history) * (height - thumbH) : 0;
+    const top = history > 0 ? (above / history) * (height - thumbH) : 0;
     const key = show ? `${Math.round(thumbH)}:${Math.round(top)}` : 'hidden';
     if (key === lastBar) return;
     lastBar = key;
@@ -582,16 +598,15 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       e.preventDefault();
       e.stopPropagation();
       thumb!.setPointerCapture?.(e.pointerId);
-      drag = { y: e.clientY, top: screen.scrollRange().topRowId };
+      drag = { y: e.clientY, top: screen.scrollLinesRange().top };
     });
     on(thumb, 'pointermove', (e) => {
       if (!drag) return;
-      const { oldestRowId, liveTopRowId, rows } = screen.scrollRange();
-      const history = liveTopRowId - oldestRowId;
+      const { history, rows } = screen.scrollLinesRange();
       const height = container.clientHeight || rows * renderer.cellHeight;
       const thumbH = Math.max(16, (height * rows) / (history + rows));
       const perPx = history / Math.max(1, height - thumbH);
-      screen.scrollToRow(Math.round(drag.top + (e.clientY - drag.y) * perPx), 'top');
+      screen.scrollToLine(Math.round(drag.top + (e.clientY - drag.y) * perPx));
     });
     on(thumb, 'pointerup', () => (drag = null));
     on(track, 'pointerdown', (e) => {
@@ -665,7 +680,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     a11y?.update();
     if (renderer.isPaused) return;
     // Content moved under a still pointer.
-    if (lastPointer && options.onLink) updateHover(lastPointer, lastMods);
+    if (lastPointer && (options.onLink || options.onFold)) updateHover(lastPointer, lastMods);
   });
   disposers.push(() => updateSub.dispose());
 
@@ -748,6 +763,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       }
       if (view.linkModifier !== undefined && lastPointer) updateHover(lastPointer, lastMods);
     },
+    setFolds: (epoch, folds) => screen.setFolds(epoch, folds),
     setSearchMatches: (matches, active) => screen.setSearchMatches(matches, active),
     setActiveMatch: (index, scroll) => screen.setActiveMatch(index, scroll),
     copySelection: copy,

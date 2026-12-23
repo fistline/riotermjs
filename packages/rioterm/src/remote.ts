@@ -181,6 +181,30 @@ export interface LinkHit {
   text: string;
 }
 
+/**
+ * Rows the VT keeps but this view draws as one line. `start` and `end` are
+ * whole logical lines. Only rows above the live screen are ever hidden, so
+ * nothing a program can still rewrite is out of sight.
+ */
+export interface Fold {
+  id: number;
+  start: number;
+  end: number;
+  /** Drawn in place of the rows while collapsed. */
+  label: string;
+  collapsed: boolean;
+}
+
+/** A collapsed fold as laid out now. */
+interface FoldSpan {
+  fold: Fold;
+  /** Last hidden row (the fold's end, or the row above the live screen). */
+  end: number;
+  /** Rows hidden by the folds above this one. */
+  before: number;
+  row: Row;
+}
+
 /** Where this view looks; restore it with restoreScroll(). */
 export interface ScrollState {
   /** Follows the live bottom (new output keeps it at the bottom). */
@@ -192,6 +216,9 @@ export interface ScrollState {
 }
 
 export type SelectionKind = 'simple' | 'block' | 'word' | 'line';
+
+/** Characters of a fold's label that take two columns (Hangul, CJK, full-width). */
+const WIDE_LABEL = /[\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]/;
 
 /** xterm.js's default word separators. */
 export const DEFAULT_WORD_SEPARATORS = " ()[]{}',\"`";
@@ -262,6 +289,13 @@ export class RemoteScreen implements RenderSource {
   private matches: SearchMatch[] = [];
   private activeMatch = -1;
   private decoByRow = new Map<number, RowDecoration[]>();
+  private folds: Fold[] = [];
+  /** Folds that arrived ahead of the snapshot of their epoch. */
+  private nextFolds: { epoch: number; folds: Fold[] } | null = null;
+  /** Folds a search hit opened in this view only, until the search ends. */
+  private searchOpened = new Set<number>();
+  /** Collapsed folds, in row order. */
+  private spans: FoldSpan[] = [];
   /** Bumped on every row store; URL detection caches by it. */
   private gen = 0;
   private urlCache = new Map<number, { gen: number; hits: Array<{ start: [number, number]; end: [number, number]; uri: string }> }>();
@@ -338,6 +372,9 @@ export class RemoteScreen implements RenderSource {
         this.matches = [];
         this.activeMatch = -1;
         this.decoByRow.clear();
+        this.searchOpened.clear();
+        this.folds = this.nextFolds?.epoch === frame.epoch ? this.nextFolds.folds : [];
+        this.nextFolds = null;
       }
       this.rowsById.clear();
       this.requested.clear();
@@ -354,6 +391,7 @@ export class RemoteScreen implements RenderSource {
     this.seq = frame.seq;
     this.oldest = frame.topId - frame.scrollbackLen;
     const prevView = this.viewTop();
+    const liveMoved = this.liveTop !== frame.topId;
     this.liveTop = frame.topId;
     this.cursor = frame.cursor;
     if (frame.altScreen !== this.altScreen) {
@@ -366,6 +404,8 @@ export class RemoteScreen implements RenderSource {
       this.allDirty = true;
     }
     this.modes = frame.modes;
+    // Rows leaving the live screen join the fold they belong to.
+    if (frame.type === 'snapshot' || (liveMoved && this.folds.length > 0)) this.layoutFolds();
     // Only a following view moves with the live screen; a reader stays put.
     if (this.viewTop() !== prevView) this.allDirty = true;
     const links = linkTable(frame.links);
@@ -447,11 +487,12 @@ export class RemoteScreen implements RenderSource {
     this.cellBuf = new Uint32Array(cols * rows * CELL_WORDS);
     this.dirty = new Array(rows).fill(true);
     this.rowsById.clear();
+    this.layoutFolds(); // labels are laid out for the width
     this.allDirty = true;
   }
 
   private markId(id: number): void {
-    const line = id - this.viewTop();
+    const line = this.lineOf(id);
     if (line >= 0 && line < this.options.rows) this.dirty[line] = true;
   }
 
@@ -461,7 +502,109 @@ export class RemoteScreen implements RenderSource {
 
   private viewTop(): number {
     if (this.follow || this.altScreen) return this.liveTop;
-    return Math.min(this.liveTop, Math.max(this.minTop(), this.anchorTop));
+    const top = Math.min(this.liveTop, Math.max(this.minTop(), this.anchorTop));
+    return this.spanAt(top)?.fold.start ?? top;
+  }
+
+  // ---- folds
+  //
+  // A row's place counts the visible rows up to it: its id less the rows
+  // hidden above it. The viewport is a window over places; without folds a
+  // place is the id itself.
+
+  /**
+   * The folds of `epoch`, replacing the ones held. For an epoch this view has
+   * not reached they wait for its snapshot.
+   */
+  setFolds(epoch: number, folds: Fold[]): void {
+    const sorted = [...folds].sort((a, b) => a.start - b.start);
+    if (epoch !== this.epochNo) {
+      this.nextFolds = { epoch, folds: sorted };
+      return;
+    }
+    this.folds = sorted;
+    this.layoutFolds();
+    this.emitUpdate();
+  }
+
+  private layoutFolds(): void {
+    const had = this.spans.length > 0;
+    this.spans = [];
+    let before = 0;
+    for (const fold of this.altScreen ? [] : this.folds) {
+      const end = Math.min(fold.end, this.liveTop - 1);
+      if (!fold.collapsed || end <= fold.start || this.searchOpened.has(fold.id)) continue;
+      this.spans.push({ fold, end, before, row: this.labelRow(fold.label) });
+      before += end - fold.start;
+    }
+    if (had || this.spans.length > 0) this.allDirty = true;
+  }
+
+  private labelRow(label: string): Row {
+    const widths = [...label].map((c) => (WIDE_LABEL.test(c) ? 2 : 1));
+    const line: WireLine = { y: 0, id: 0, runs: [{ x: 0, text: label, widths, flags: RUN_DIM }] };
+    return this.buildRow(line, null)!;
+  }
+
+  /** The last span starting at or above a row. */
+  private spanBefore(key: number, of: (s: FoldSpan) => number): FoldSpan | undefined {
+    let lo = 0;
+    let hi = this.spans.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (of(this.spans[mid]) <= key) lo = mid + 1;
+      else hi = mid;
+    }
+    return this.spans[lo - 1];
+  }
+
+  /** The collapsed fold a row belongs to. */
+  private spanAt(id: number): FoldSpan | undefined {
+    const span = this.spanBefore(id, (s) => s.fold.start);
+    return span && id <= span.end ? span : undefined;
+  }
+
+  /** A hidden row is where its fold's line is. */
+  private placeOf(id: number): number {
+    const span = this.spanBefore(id, (s) => s.fold.start);
+    if (!span) return id;
+    if (id <= span.end) return span.fold.start - span.before;
+    return id - span.before - (span.end - span.fold.start);
+  }
+
+  private idAtPlace(place: number): number {
+    const span = this.spanBefore(place, (s) => s.fold.start - s.before);
+    if (!span) return place;
+    if (place === span.fold.start - span.before) return span.fold.start;
+    return place + span.before + (span.end - span.fold.start);
+  }
+
+  /** Viewport line of a row (may be outside the viewport). */
+  private lineOf(id: number): number {
+    return this.placeOf(id) - this.placeOf(this.viewTop());
+  }
+
+  /** What a viewport line draws: a row, or a collapsed fold's line. */
+  private rowAt(line: number): Row | undefined {
+    const id = this.rowIdAt(line);
+    return this.spanAt(id)?.row ?? this.rowsById.get(id);
+  }
+
+  /** The collapsed fold drawn on a viewport line. */
+  foldLineAt(line: number): Fold | undefined {
+    return this.spanAt(this.rowIdAt(line))?.fold;
+  }
+
+  /** The fold a viewport line belongs to, collapsed or open. */
+  foldAt(line: number): Fold | undefined {
+    const id = this.rowIdAt(line);
+    return this.altScreen ? undefined : this.folds.find((f) => id >= f.start && id <= f.end);
+  }
+
+  /** Line of the live screen shown on a viewport line; undefined for scrollback. */
+  liveLineAt(line: number): number | undefined {
+    const live = this.rowIdAt(line) - this.liveTop;
+    return live >= 0 ? live : undefined;
   }
 
   private overscanRows(): number {
@@ -472,16 +615,25 @@ export class RemoteScreen implements RenderSource {
   private evict(): void {
     const rows = this.options.rows;
     const margin = this.overscanRows() + rows;
-    const view = this.viewTop();
+    const view = this.placeOf(this.viewTop());
     if (this.rowsById.size <= rows * 4 + margin * 2) return;
     for (const id of this.rowsById.keys()) {
       const nearLive = id >= this.liveTop - rows && id < this.liveTop + rows;
-      const nearView = id >= view - margin && id < view + rows + margin;
+      const place = this.placeOf(id);
+      const nearView = place >= view - margin && place < view + rows + margin && !this.spanAt(id);
       if (!nearLive && !nearView) this.rowsById.delete(id);
     }
   }
 
   private storeLine(id: number, line: WireLine, links: Map<number, string> | null): boolean {
+    const row = this.buildRow(line, links);
+    if (!row) return false;
+    this.rowsById.set(id, row);
+    this.gen++;
+    return true;
+  }
+
+  private buildRow(line: WireLine, links: Map<number, string> | null): Row | null {
     const cols = this.options.cols;
     const cells = new Uint32Array(cols * CELL_WORDS);
     for (let col = 0; col < cols; col++) {
@@ -492,7 +644,7 @@ export class RemoteScreen implements RenderSource {
     let rowLinks: Row['links'] = null;
     for (const run of line.runs) {
       const units = runCells(run);
-      if (!units) return false;
+      if (!units) return null;
       const fg = packColor(run.fg, FG_DEFAULT);
       const bg = packColor(run.bg, BG_DEFAULT);
       const flags = packFlags(run.flags);
@@ -524,27 +676,24 @@ export class RemoteScreen implements RenderSource {
         if (uri) (rowLinks ??= []).push({ start: run.x, end: Math.min(col, cols) - 1, uri });
       }
     }
-    this.rowsById.set(id, { cells, clusters, links: rowLinks, wrapped: !!line.wrapped, mark: line.mark });
-    this.gen++;
-    return true;
+    return { cells, clusters, links: rowLinks, wrapped: !!line.wrapped, mark: line.mark };
   }
 
   // ---- RenderSource
 
   snapshot(): Snapshot {
     const { cols, rows } = this.options;
-    const top = this.viewTop();
     const dirtyRows = this.allDirty ? new Array(rows).fill(true) : this.dirty.slice();
     const blank = this.blankRow(cols);
     for (let line = 0; line < rows; line++) {
       if (!dirtyRows[line]) continue;
-      const row = this.rowsById.get(top + line);
+      const row = this.rowAt(line);
       this.cellBuf.set(row?.cells ?? blank, line * cols * CELL_WORDS);
     }
-    if (this.requestRows) this.requestMissing(top);
+    if (this.requestRows) this.requestMissing();
     this.dirty.fill(false);
     this.allDirty = false;
-    const cursorLine = this.liveTop + this.cursor.row - top;
+    const cursorLine = this.lineOf(this.liveTop + this.cursor.row);
     const inView = cursorLine >= 0 && cursorLine < rows;
     return {
       cols,
@@ -556,7 +705,7 @@ export class RemoteScreen implements RenderSource {
       cursorInView: inView,
       cursorShape: this.cursor.shape,
       cursorBlinking: this.cursor.blinking ?? false,
-      displayOffset: this.liveTop - top,
+      displayOffset: this.displayOffset(),
       altScreen: this.altScreen,
       selection: this.viewportSelection(),
       dirtyRows,
@@ -564,24 +713,30 @@ export class RemoteScreen implements RenderSource {
   }
 
   /** Ask once for history rows in the viewport + overscan that this view lacks. */
-  private requestMissing(top: number): void {
+  private requestMissing(): void {
+    const top = this.placeOf(this.viewTop());
     const rows = this.options.rows;
     const over = this.overscanRows();
-    const from = Math.max(this.minTop(), top - over);
-    const to = Math.min(this.liveTop, top + rows + over); // live rows come in frames
+    const from = Math.max(this.placeOf(this.minTop()), top - over);
+    const to = Math.min(this.placeOf(this.liveTop), top + rows + over); // live rows come in frames
     let start = -1;
-    const flush = (end: number) => {
-      if (start >= 0) this.requestRows!(start, end - start);
+    let next = -1;
+    const flush = () => {
+      if (start >= 0) this.requestRows!(start, next - start);
       start = -1;
     };
-    for (let id = from; id < to; id++) {
-      const need = !this.rowsById.has(id) && !this.requested.has(id);
-      if (need) {
-        this.requested.add(id);
-        if (start < 0) start = id;
-      } else flush(id);
+    for (let place = from; place < to; place++) {
+      const id = this.idAtPlace(place);
+      if (this.rowsById.has(id) || this.requested.has(id) || this.spanAt(id)) {
+        flush();
+        continue;
+      }
+      if (id !== next) flush(); // rows hidden in between
+      this.requested.add(id);
+      if (start < 0) start = id;
+      next = id + 1;
     }
-    flush(to);
+    flush();
   }
 
   private blankCache: Uint32Array | undefined;
@@ -597,11 +752,12 @@ export class RemoteScreen implements RenderSource {
   }
 
   clusterText(line: number, col: number): string | undefined {
-    return this.rowsById.get(this.viewTop() + line)?.clusters?.get(col);
+    return this.rowAt(line)?.clusters?.get(col);
   }
 
   decorations(line: number): RowDecoration[] | undefined {
-    return this.decoByRow.get(this.viewTop() + line);
+    const id = this.rowIdAt(line);
+    return this.spanAt(id) ? undefined : this.decoByRow.get(id);
   }
 
   setCellSize(cellWidth: number, cellHeight: number): void {
@@ -623,7 +779,7 @@ export class RemoteScreen implements RenderSource {
 
   /** Lines scrolled into history; 0 is the live screen. */
   displayOffset(): number {
-    return this.liveTop - this.viewTop();
+    return this.placeOf(this.liveTop) - this.placeOf(this.viewTop());
   }
 
   /** True while new output keeps this view at the bottom. */
@@ -636,11 +792,28 @@ export class RemoteScreen implements RenderSource {
     return { oldestRowId: this.minTop(), liveTopRowId: this.liveTop, topRowId: this.viewTop(), rows: this.options.rows };
   }
 
+  /** The same in visible lines (a collapsed fold is one): lines above the live screen, and above the viewport. */
+  scrollLinesRange(): { history: number; top: number; rows: number } {
+    const oldest = this.placeOf(this.minTop());
+    return {
+      history: this.placeOf(this.liveTop) - oldest,
+      top: this.placeOf(this.viewTop()) - oldest,
+      rows: this.options.rows,
+    };
+  }
+
+  /** Put this many visible lines of scrollback above the viewport. */
+  scrollToLine(top: number): void {
+    if (!this.altScreen) this.setTop(this.placeOf(this.minTop()) + top);
+  }
+
+  /** `top` is a place (see "folds"). */
   private setTop(top: number): void {
     const prev = this.viewTop();
-    const clamped = Math.min(this.liveTop, Math.max(this.minTop(), Math.round(top)));
-    this.follow = clamped >= this.liveTop;
-    this.anchorTop = clamped;
+    const live = this.placeOf(this.liveTop);
+    const clamped = Math.min(live, Math.max(this.placeOf(this.minTop()), Math.round(top)));
+    this.follow = clamped >= live;
+    this.anchorTop = this.idAtPlace(clamped);
     if (this.viewTop() === prev) return;
     this.allDirty = true;
     this.emitUpdate();
@@ -653,23 +826,24 @@ export class RemoteScreen implements RenderSource {
    */
   scrollLines(delta: number): void {
     if (this.altScreen) return;
-    this.setTop(this.viewTop() - Math.trunc(delta));
+    this.setTop(this.placeOf(this.viewTop()) - Math.trunc(delta));
   }
 
   scrollToBottom(): void {
     if (this.follow) return;
-    this.setTop(this.liveTop);
+    this.setTop(this.placeOf(this.liveTop));
   }
 
   /** Bring a row into view: 'nearest' moves only if needed. */
   scrollToRow(rowId: number, align: 'top' | 'center' | 'nearest' = 'nearest'): void {
     if (this.altScreen) return;
     const rows = this.options.rows;
-    const top = this.viewTop();
-    if (align === 'top') this.setTop(rowId);
-    else if (align === 'center') this.setTop(rowId - Math.floor(rows / 2));
-    else if (rowId < top) this.setTop(rowId);
-    else if (rowId >= top + rows) this.setTop(rowId - rows + 1);
+    const top = this.placeOf(this.viewTop());
+    const place = this.placeOf(rowId);
+    if (align === 'top') this.setTop(place);
+    else if (align === 'center') this.setTop(place - Math.floor(rows / 2));
+    else if (place < top) this.setTop(place);
+    else if (place >= top + rows) this.setTop(place - rows + 1);
   }
 
   scrollState(): ScrollState {
@@ -681,14 +855,14 @@ export class RemoteScreen implements RenderSource {
    * clamp; a state from another epoch (rows renumbered) goes to the bottom.
    */
   restoreScroll(state: ScrollState): void {
-    if (state.follow || state.epoch !== this.epoch) this.setTop(this.liveTop);
-    else this.setTop(state.topRowId);
+    if (state.follow || state.epoch !== this.epoch) this.setTop(this.placeOf(this.liveTop));
+    else this.setTop(this.placeOf(state.topRowId));
   }
 
   // ---- per-view selection (row id + column)
 
   private posAt(viewportLine: number, col: number): [number, number] {
-    return [this.viewTop() + viewportLine, Math.max(0, Math.min(this.options.cols - 1, col))];
+    return [this.rowIdAt(viewportLine), Math.max(0, Math.min(this.options.cols - 1, col))];
   }
 
   /**
@@ -697,7 +871,12 @@ export class RemoteScreen implements RenderSource {
    * while extended.
    */
   selectionBegin(viewportLine: number, col: number, kind: SelectionKind = 'simple', _sideRight?: boolean): void {
-    const at = this.posAt(viewportLine, col);
+    this.selectionBeginAt(...this.posAt(viewportLine, col), kind);
+  }
+
+  /** selectionBegin at a row id: the row may have scrolled since the press. */
+  selectionBeginAt(rowId: number, col: number, kind: SelectionKind = 'simple'): void {
+    const at: [number, number] = [rowId, col];
     if (kind === 'word' || kind === 'line') {
       const unit = kind === 'word' ? this.wordBounds(at) : this.lineBounds(at[0]);
       this.sel = { anchor: unit[0], head: unit[1], kind, unit };
@@ -772,7 +951,41 @@ export class RemoteScreen implements RenderSource {
     return { start: { rowId: o.start[0], col: o.start[1] }, end: { rowId: o.end[0], col: o.end[1] }, block: o.isBlock };
   }
 
+  /** Is a viewport cell inside the selection? */
+  selectionContains(line: number, col: number): boolean {
+    const o = this.ordered();
+    if (!o) return false;
+    const at = this.posAt(line, col);
+    if (o.isBlock && (col < o.start[1] || col > o.end[1])) return false;
+    return o.isBlock ? at[0] >= o.start[0] && at[0] <= o.end[0] : cmp(at, o.start) >= 0 && cmp(at, o.end) <= 0;
+  }
+
+  /**
+   * This view holds every selected row, so getSelection() is the whole text.
+   * Otherwise ask the VT for selectionRange().
+   */
+  selectionHeld(): boolean {
+    const o = this.ordered();
+    if (!o) return true;
+    if (o.end[0] - o.start[0] >= this.rowsById.size) return false;
+    for (let id = o.start[0]; id <= o.end[0]; id++) if (!this.rowsById.has(id)) return false;
+    return true;
+  }
+
+  /** The selection, first end first. An end on a collapsed fold takes the whole fold. */
   private ordered(): { start: [number, number]; end: [number, number]; isBlock: boolean } | null {
+    const o = this.orderedEnds();
+    if (!o || this.spans.length === 0) return o;
+    const first = this.spanAt(o.start[0]);
+    const last = this.spanAt(o.end[0]);
+    return {
+      start: first ? [first.fold.start, o.isBlock ? o.start[1] : 0] : o.start,
+      end: last ? [last.end, o.isBlock ? o.end[1] : this.options.cols - 1] : o.end,
+      isBlock: o.isBlock,
+    };
+  }
+
+  private orderedEnds(): { start: [number, number]; end: [number, number]; isBlock: boolean } | null {
     if (!this.sel) return null;
     const { anchor, head, kind } = this.sel;
     const isBlock = kind === 'block';
@@ -789,11 +1002,10 @@ export class RemoteScreen implements RenderSource {
   private viewportSelection(): Selection | null {
     const o = this.ordered();
     if (!o) return null;
-    const top = this.viewTop();
     return {
-      startLine: o.start[0] - top,
+      startLine: this.lineOf(o.start[0]),
       startCol: o.start[1],
-      endLine: o.end[0] - top,
+      endLine: this.lineOf(o.end[0]),
       endCol: o.end[1],
       isBlock: o.isBlock,
     };
@@ -903,13 +1115,24 @@ export class RemoteScreen implements RenderSource {
     this.activeMatch = index;
     this.rebuildDecorations();
     const m = this.matches[index];
-    if (m && scroll) {
-      const top = this.viewTop();
-      if (m.startRowId < top || m.startRowId >= top + this.options.rows) this.scrollToRow(m.startRowId, 'center');
+    if (!m) return;
+    const hiding = [this.spanAt(m.startRowId), this.spanAt(m.endRowId)].filter((s) => s !== undefined);
+    if (hiding.length > 0) {
+      for (const s of hiding) this.searchOpened.add(s.fold.id);
+      this.layoutFolds();
+      this.emitUpdate();
+    }
+    if (scroll) {
+      const line = this.lineOf(m.startRowId);
+      if (line < 0 || line >= this.options.rows) this.scrollToRow(m.startRowId, 'center');
     }
   }
 
   clearSearch(): void {
+    if (this.searchOpened.size > 0) {
+      this.searchOpened.clear();
+      this.layoutFolds();
+    }
     this.setSearchMatches([]);
   }
 
@@ -933,21 +1156,21 @@ export class RemoteScreen implements RenderSource {
 
   /** Plain text of a viewport row (tests, accessibility). */
   textRow(line: number): string {
-    const row = this.rowsById.get(this.viewTop() + line);
+    const row = this.rowAt(line);
     return row ? this.rowText(row, 0, this.options.cols - 1) : '';
   }
 
   /** Row id at a viewport line. */
   rowIdAt(line: number): number {
-    return this.viewTop() + line;
+    const top = this.viewTop();
+    return this.spans.length === 0 ? top + line : this.idAtPlace(this.placeOf(top) + line);
   }
 
   /** OSC 8 link, else a detected URL, under a viewport cell. */
   linkAt(line: number, col: number): LinkHit | undefined {
-    const top = this.viewTop();
-    const id = top + line;
+    const id = this.rowIdAt(line);
     const row = this.rowsById.get(id);
-    if (!row) return undefined;
+    if (!row || this.spanAt(id)) return undefined;
     const osc = row.links?.find((l) => col >= l.start && col <= l.end);
     if (osc) {
       return {
@@ -969,9 +1192,9 @@ export class RemoteScreen implements RenderSource {
     return {
       uri: hit.uri,
       kind: 'url',
-      line: hit.start[0] - top,
+      line: this.lineOf(hit.start[0]),
       startCol: hit.start[1],
-      endLine: hit.end[0] - top,
+      endLine: this.lineOf(hit.end[0]),
       endCol: hit.end[1],
       text: hit.uri,
     };
