@@ -223,9 +223,18 @@ const WIDE_LABEL = /[\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\uac00-\ud7a3\uf900-
 /** xterm.js's default word separators. */
 export const DEFAULT_WORD_SEPARATORS = " ()[]{}',\"`";
 
-// Scheme URLs. Trailing punctuation and unbalanced closers are trimmed after.
-const URL_RE = /\b(?:https?|ftp|file):\/\/[^\s<>"'`\u0000]+/g;
+// Scheme URLs. Trailing punctuation and unbalanced closers are trimmed after. CJK and full-width punctuation
+// (not the letters 々〆〇) is the sentence's, never the address's.
+const URL_RE =
+  /\b(?:https?|ftp|file):\/\/[^\s<>"'`\u0000\u2018-\u201f\u2026\u3001-\u3004\u3008-\u3020\u3030\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
 const TRAILING = /[.,;:!?]+$/;
+/**
+ * A Korean particle written onto an address (`https://x.y/490)의`): the Hangul at its end, right after a Latin
+ * letter, a digit or a closer. After `/`, `=` or `-` Hangul is the address's own (`…/wiki/한국`), and so is a word
+ * that is no particle (`…/wiki/C언어`).
+ */
+const PARTICLE =
+  /([A-Za-z0-9)\]}])(?:을|를|은|는|이|가|에|의|로|와|과|도|만|나|랑|으로|에서|에게|까지|부터|처럼|보다|이나|이랑|하고|(?:이)?(?:라|란|라는|라고|며|고|다)|입니다|인데|에는|에도|에만|에서는|에서도|으로는|로는|까지는|부터는)$/;
 
 export interface RemoteScreenOptions {
   /**
@@ -1034,11 +1043,22 @@ export class RemoteScreen implements RenderSource {
       const to = id === o.end[0] || o.isBlock ? o.end[1] : this.options.cols - 1;
       const row = this.rowsById.get(id);
       const joins = !!row?.wrapped && id < o.end[0] && !o.isBlock;
-      const text = row ? this.rowText(row, from, to, !joins) : '';
+      const text = row ? this.rowText(row, from, joins ? to - this.wrapGap(id) : to, !joins) : '';
       out += text;
       if (id < o.end[0] && !joins) out += '\n';
     }
     return out;
+  }
+
+  /**
+   * 1 when the last column of a wrapped row is no text: a two-column character did not fit there and
+   * went to the next row. A blank the program wrote is in the row's runs (a space); this one is not.
+   */
+  private wrapGap(id: number): 0 | 1 {
+    const last = this.rowsById.get(id)?.cells[(this.options.cols - 1) * CELL_WORDS];
+    const next = this.rowsById.get(id + 1)?.cells[0];
+    return next !== undefined && (last! & 0x1fffff) === 0 && ((last! >>> 21) & 0b11) !== WIDE_SPACER &&
+      ((next >>> 21) & 0b11) === WIDE_WIDE ? 1 : 0;
   }
 
   private cellText(row: Row, col: number): string {
@@ -1252,7 +1272,8 @@ export class RemoteScreen implements RenderSource {
     for (let id = startId; ; id++) {
       const row = this.rowsById.get(id);
       if (!row) break;
-      for (let col = 0; col < cols; col++) {
+      const end = row.wrapped ? cols - this.wrapGap(id) : cols;
+      for (let col = 0; col < end; col++) {
         const t = this.cellText(row, col);
         for (let k = 0; k < t.length; k++) pos.push([id, col]);
         text += t;
@@ -1261,7 +1282,7 @@ export class RemoteScreen implements RenderSource {
     }
     const hits: Array<{ start: [number, number]; end: [number, number]; uri: string }> = [];
     for (const m of text.matchAll(URL_RE)) {
-      let uri = m[0].replace(TRAILING, '');
+      let uri = m[0].replace(TRAILING, '').replace(PARTICLE, '$1').replace(TRAILING, '');
       // Drop closers that do not close anything inside the URL: "(see https://x.y/a)".
       for (const [open, close] of [['(', ')'], ['[', ']'], ['{', '}']]) {
         while (uri.endsWith(close) && uri.split(open).length < uri.split(close).length) {

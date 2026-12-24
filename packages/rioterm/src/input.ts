@@ -68,13 +68,19 @@ export function isCjkChar(data: string): boolean {
 }
 
 function isImeKey(e: KeyboardEvent): boolean {
-  return (
-    e.isComposing ||
-    e.keyCode === 229 ||
-    e.key === 'Process' ||
-    e.key === 'Unidentified' ||
-    isCjkChar(e.key)
-  );
+  if (e.isComposing || e.keyCode === 229 || e.key === 'Process' || e.key === 'Unidentified') return true;
+  // Ctrl+C under a Korean layout is `ㅊ` with ctrlKey: a chord for the program, never text of an IME.
+  return !e.ctrlKey && isCjkChar(e.key);
+}
+
+/**
+ * The letter a chord names, lower case. A layout without Latin letters (Korean, Cyrillic) reports its own
+ * character for Ctrl+C; the key's place on the keyboard says which chord was meant.
+ */
+export function chordLetter(e: KeyboardEvent): string {
+  const key = e.key.toLowerCase();
+  if ([...key].length !== 1 || key.charCodeAt(0) < 0x80) return key;
+  return /^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase() : key;
 }
 
 export function attachInput(

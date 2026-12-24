@@ -171,6 +171,37 @@ describe('RemoteScreen', () => {
     expect(u.linkAt(0, 6)).toMatchObject({ kind: 'url', uri: 'https://e.org/a', text: 'https://e.org/a' });
   });
 
+  it('a wide character that did not fit leaves no space in the copied text or in an address', () => {
+    const wide = (x: number, text: string) => ({ x, text, widths: [...text].map(() => 2) });
+    const s = new RemoteScreen(5, 5);
+    s.apply(
+      snapshot(
+        [
+          { y: 0, wrapped: true, runs: [wide(0, '가나')] },
+          // Here the program wrote a space in the last column.
+          { y: 1, wrapped: true, runs: [{ ...wide(0, '다라'), text: '다라 ', widths: [2, 2, 1] }] },
+          { y: 2, runs: [wide(0, '마')] },
+        ],
+        { cols: 5, rows: 5 },
+      ),
+    );
+    s.selectionBegin(0, 0);
+    s.selectionUpdate(2, 4);
+    expect(s.getSelection()).toBe('가나다라 마');
+
+    const u = new RemoteScreen(17, 2);
+    u.apply(
+      snapshot(
+        [
+          { y: 0, wrapped: true, runs: [{ x: 0, text: 'https://e.org/w/' }] },
+          { y: 1, runs: [wide(0, '한국')] },
+        ],
+        { cols: 17, rows: 2 },
+      ),
+    );
+    expect(u.linkAt(0, 3)).toMatchObject({ uri: 'https://e.org/w/한국' });
+  });
+
   it('drives CanvasRenderer: one damaged row repaints one row', () => {
     installRecordingContext();
     const s = new RemoteScreen(10, 4);

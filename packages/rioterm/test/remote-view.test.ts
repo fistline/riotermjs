@@ -205,6 +205,63 @@ describe('links', () => {
     expect(opened).toEqual(['https://e.org/a']);
     expect(texts).toEqual(['https://e.org/a']);
   });
+
+  it('an address ends where the sentence around it goes on', () => {
+    const { h } = mount({ cols: 60 });
+    const at = (line: string) => {
+      h.apply(snapshot(0, [line, '', '', ''], { cols: 60 }));
+      return h.screen.linkAt(0, line.indexOf('http') + 1)?.uri;
+    };
+    for (const [line, uri] of [
+      ['(PR https://e.org/pull/490)의 내용', 'https://e.org/pull/490'],
+      ['https://e.org/a를 여세요', 'https://e.org/a'],
+      ['https://e.org/a에서는 안 됩니다', 'https://e.org/a'],
+      ['https://e.org/a입니다.', 'https://e.org/a'],
+      ['「https://e.org/a」を開く', 'https://e.org/a'],
+      ['见 https://e.org/a，然后', 'https://e.org/a'],
+      // Hangul that is the address's own stays.
+      ['https://ko.e.org/wiki/한국', 'https://ko.e.org/wiki/한국'],
+      ['https://ko.e.org/wiki/이순신', 'https://ko.e.org/wiki/이순신'],
+      ['https://ko.e.org/wiki/C언어', 'https://ko.e.org/wiki/C언어'],
+      ['https://한국.kr/a?q=가', 'https://한국.kr/a?q=가'],
+    ] as const) {
+      expect(at(line), line).toBe(uri);
+    }
+  });
+});
+
+describe('chords under a layout without Latin letters', () => {
+  const press = (init: KeyboardEventInit) => {
+    const copied: string[] = [];
+    const { h, sent, mouse, container } = mount({ onCopy: (t) => copied.push(t) });
+    h.apply(snapshot(0, ['abc', '', '', '']));
+    if (init.shiftKey) {
+      mouse('mousedown', 0, 0);
+      mouse('mousemove', 0, 1);
+      mouse('mouseup', 0, 1);
+    }
+    sent.length = 0;
+    const e = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+    container.querySelector('textarea')!.dispatchEvent(e);
+    return { sent, copied };
+  };
+
+  it('Ctrl+C reaches the program with its place on the keyboard', () => {
+    expect(press({ key: 'ㅊ', code: 'KeyC', ctrlKey: true }).sent).toMatchObject([
+      { type: 'key', key: 'ㅊ', code: 'KeyC', action: 'press' },
+    ]);
+    expect(press({ key: 'с', code: 'KeyC', ctrlKey: true }).sent).toHaveLength(1);
+  });
+
+  it('Hangul without Ctrl is still the input method’s', () => {
+    expect(press({ key: 'ㅊ', code: 'KeyC' }).sent).toEqual([]);
+  });
+
+  it('Ctrl+Shift+C copies', () => {
+    const { sent, copied } = press({ key: 'ㅊ', code: 'KeyC', ctrlKey: true, shiftKey: true });
+    expect(copied).toEqual(['ab']);
+    expect(sent).toEqual([]);
+  });
 });
 
 // ------------------------------------------------------------ search, cursor, theme

@@ -15,7 +15,7 @@
 
 import { A11yMirror, type A11yMirrorOptions } from './a11y.js';
 import { CanvasRenderer, type CanvasLiveOptions, type CanvasRendererOptions } from './canvas.js';
-import { attachInput, PreeditOverlay } from './input.js';
+import { attachInput, chordLetter, PreeditOverlay } from './input.js';
 import {
   RemoteScreen,
   type Fold,
@@ -208,7 +208,7 @@ function fastHeld(e: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftK
 }
 
 const isCopyShortcut = (e: KeyboardEvent) =>
-  (e.metaKey && !e.ctrlKey && e.key === 'c') || (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c');
+  (e.metaKey && !e.ctrlKey && !e.shiftKey && chordLetter(e) === 'c') || (e.ctrlKey && e.shiftKey && chordLetter(e) === 'c');
 
 export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOptions = {}): RemoteHandle {
   // A copy: setOptions() changes it, and handlers read it when they run.
@@ -307,7 +307,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
           if (isCopyShortcut(e) && copy()) return true;
           // Browser shortcuts (cmd+v arrives as a paste event).
           if (e.metaKey) return false;
-          if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'v') return false;
+          if (e.ctrlKey && e.shiftKey && chordLetter(e) === 'v') return false;
           const macOption = e.altKey && !e.ctrlKey && isMac();
           if (macOption && options.macOptionIsMeta) {
             // Option as Meta: the key's own character, with alt (the VT sends ESC + it).
