@@ -231,10 +231,11 @@ const TRAILING = /[.,;:!?]+$/;
 /**
  * A Korean particle written onto an address (`https://x.y/490)의`): the Hangul at its end, right after a Latin
  * letter, a digit or a closer. After `/`, `=` or `-` Hangul is the address's own (`…/wiki/한국`), and so is a word
- * that is no particle (`…/wiki/C언어`).
+ * that is no particle (`…/wiki/C언어`). An address with Hangul in it ends as it is written: `…/wiki/을지로1가` is a
+ * place, not a place and a particle.
  */
 const PARTICLE =
-  /([A-Za-z0-9)\]}])(?:을|를|은|는|이|가|에|의|로|와|과|도|만|나|랑|으로|에서|에게|까지|부터|처럼|보다|이나|이랑|하고|(?:이)?(?:라|란|라는|라고|며|고|다)|입니다|인데|에는|에도|에만|에서는|에서도|으로는|로는|까지는|부터는)$/;
+  /^([!-~]*[A-Za-z0-9)\]}])(?:을|를|은|는|이|가|에|의|로|와|과|도|만|나|랑|으로|에서|에게|까지|부터|처럼|보다|이나|이랑|하고|(?:이)?(?:라|란|라는|라고|며|고|다)|입니다|인데|에는|에도|에만|에서는|에서도|으로는|로는|까지는|부터는)$/;
 
 export interface RemoteScreenOptions {
   /**

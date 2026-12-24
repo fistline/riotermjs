@@ -223,6 +223,7 @@ describe('links', () => {
       ['https://ko.e.org/wiki/한국', 'https://ko.e.org/wiki/한국'],
       ['https://ko.e.org/wiki/이순신', 'https://ko.e.org/wiki/이순신'],
       ['https://ko.e.org/wiki/C언어', 'https://ko.e.org/wiki/C언어'],
+      ['https://ko.e.org/wiki/을지로1가', 'https://ko.e.org/wiki/을지로1가'],
       ['https://한국.kr/a?q=가', 'https://한국.kr/a?q=가'],
     ] as const) {
       expect(at(line), line).toBe(uri);
