@@ -222,6 +222,30 @@ describe('mountRemote', () => {
     parent.remove();
   });
 
+  it('asks for its size again when a frame of the former size came in between', () => {
+    installRecordingContext();
+    const parent = document.body.appendChild(document.createElement('div'));
+    let width = 960;
+    Object.defineProperty(parent, 'clientWidth', { get: () => width });
+    Object.defineProperty(parent, 'clientHeight', { value: 400 });
+    const asked: number[] = [];
+    const h = mountRemote(parent, { role: 'owner', fontSize: 14, autoFocus: false, onResize: (cols) => asked.push(cols) });
+    h.setFont({});
+    const wide = h.screen.options.cols, rows = h.screen.options.rows;
+    asked.length = 0;
+    width = 480;
+    h.setFont({});
+    h.apply(wireFrame('snapshot', { cols: wide, rows, lines: [] })); // sent before the program was resized
+    expect(h.screen.options.cols).toBe(wide);
+    width = 960;
+    h.setFont({});
+    expect(asked).toEqual([wide / 2, wide]);
+    h.setFont({});
+    expect(asked.length).toBe(2);
+    h.dispose();
+    parent.remove();
+  });
+
   it('observer has no input surface and never sends', () => {
     installRecordingContext();
     const parent = document.createElement('div');

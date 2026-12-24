@@ -547,10 +547,9 @@ export class CanvasRenderer {
     // The epsilon: 880 / 8.8 is 99.99999999999999.
     const cols = Math.max(2, Math.floor(width / this.cellWidth + 1e-6));
     const rows = Math.max(2, Math.floor(height / this.cellHeight + 1e-6));
-    if (cols !== this.term.options.cols || rows !== this.term.options.rows) {
-      this.term.resize(cols, rows);
-      this.resizeCanvas();
-    }
+    const { cols: hadCols, rows: hadRows } = this.term.options;
+    this.term.resize(cols, rows);
+    if (cols !== hadCols || rows !== hadRows) this.resizeCanvas();
   }
 
   schedule(): void {

@@ -329,6 +329,9 @@ export class RemoteScreen implements RenderSource {
   }
 
   /** The view changed its grid (fit); tell the VT. */
+  /** The size the view asked for last. */
+  private asked: [cols: number, rows: number] | undefined;
+
   onResize(fn: (cols: number, rows: number) => void): Disposable {
     this.resizeListeners.add(fn);
     return { dispose: () => this.resizeListeners.delete(fn) };
@@ -765,14 +768,21 @@ export class RemoteScreen implements RenderSource {
     this.options.cellHeight = cellHeight;
   }
 
-  /** The view's grid changed (fit). Live rows are cleared until the VT answers. */
+  /**
+   * The view's grid changed (fit). Live rows are cleared until the VT answers.
+   * Frames of the former size may still come and set the grid back, so the
+   * size asked for last counts too: without it, going back to that former
+   * size would ask for nothing, and the VT would keep the other one.
+   */
   resize(cols: number, rows: number): void {
     const c = Math.max(2, Math.floor(cols));
     const r = Math.max(2, Math.floor(rows));
-    if (c === this.options.cols && r === this.options.rows) return;
-    this.allocate(c, r);
+    const same = c === this.options.cols && r === this.options.rows;
+    if (same && (!this.asked || (this.asked[0] === c && this.asked[1] === r))) return;
+    this.asked = [c, r];
+    if (!same) this.allocate(c, r);
     for (const fn of this.resizeListeners) fn(c, r);
-    this.emitUpdate();
+    if (!same) this.emitUpdate();
   }
 
   // ---- viewport (scrollback is held by the VT; this view keeps a window)

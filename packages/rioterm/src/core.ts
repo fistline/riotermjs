@@ -285,6 +285,7 @@ export class Terminal {
   }
 
   resize(cols: number, rows: number): void {
+    if (cols === this.options.cols && rows === this.options.rows) return;
     const c = Math.max(2, Math.floor(cols));
     const r = Math.max(2, Math.floor(rows));
     this.options.cols = c;
