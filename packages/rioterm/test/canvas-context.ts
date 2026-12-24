@@ -25,8 +25,10 @@ export class RecordingContext {
   letterSpacing = '0px';
   /** The attributes getContext() was first called with (alpha, …). */
   attributes: CanvasRenderingContext2DSettings | undefined;
-  /** Width measureText reports for any text (tests may override per text). */
-  textWidth: (text: string) => number = () => 8.4;
+  /** Width measureText reports for any text at a font size (tests may override per text). */
+  textWidth: (text: string, fontPx: number) => number = () => 8.4;
+  /** Ink above and below the baseline. */
+  textInk: (text: string, fontPx: number) => [number, number] = () => [10, 2];
 
   constructor(
     readonly log: DrawCall[],
@@ -39,7 +41,9 @@ export class RecordingContext {
   measureText(text: string) {
     // Like browsers, the advance includes letterSpacing per character.
     const spacing = parseFloat(this.letterSpacing) || 0;
-    return { width: this.textWidth(text) + [...text].length * spacing, actualBoundingBoxAscent: 10, actualBoundingBoxDescent: 2 };
+    const px = parseFloat(/([\d.]+)px/.exec(this.font)?.[1] ?? '0');
+    const [actualBoundingBoxAscent, actualBoundingBoxDescent] = this.textInk(text, px);
+    return { width: this.textWidth(text, px) + [...text].length * spacing, actualBoundingBoxAscent, actualBoundingBoxDescent };
   }
   fillRect(...args: unknown[]) {
     this.rec('fillRect', args);
@@ -63,8 +67,22 @@ export class RecordingContext {
   }
   save() {}
   restore() {}
-  beginPath() {}
-  rect() {}
+  /** Rectangles of the open path; fill() logs each as a fillRect. */
+  private path: unknown[][] = [];
+  beginPath() {
+    this.path = [];
+  }
+  closePath() {}
+  moveTo() {}
+  lineTo() {}
+  bezierCurveTo() {}
+  stroke() {}
+  fill() {
+    for (const r of this.path) this.rec('fillRect', r);
+  }
+  rect(...args: unknown[]) {
+    this.path.push(args);
+  }
   clip() {}
   /** Calls since the last take(), across every canvas. */
   take(): DrawCall[] {
@@ -85,7 +103,8 @@ export function installRecordingContext(): RecordingContext {
     if (!ctx) {
       ctx = new RecordingContext(log, this);
       ctx.attributes = attributes;
-      ctx.textWidth = (t) => shared.textWidth(t);
+      ctx.textWidth = (t, px) => shared.textWidth(t, px);
+      ctx.textInk = (t, px) => shared.textInk(t, px);
       contexts.set(this, ctx);
     }
     return ctx;

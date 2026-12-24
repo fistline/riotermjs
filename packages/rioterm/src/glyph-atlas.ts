@@ -6,10 +6,11 @@
 //
 // The atlas belongs to one font + device pixel ratio + cell size: the
 // renderer drops it when any of those change. Cell widths are never
-// measured here — they come from the VT (narrow = 1 cell, wide = 2). A
-// glyph from a fallback font that is wider than its cells is squeezed into
-// them; a narrower one in a wide cell (CJK/emoji fallback) is centred. The
-// measurement is per entry, once.
+// measured here — they come from the VT (narrow = 1 cell, wide = 2). Where
+// a glyph sits in them is the caller's `place` (the renderer's GlyphFitter);
+// without one a glyph wider than its cells is squeezed into them and a
+// narrower one in a wide cell is centred. Asked once per entry. A slot is
+// one cell high: ink that leaves the row is cut.
 
 import { STYLE_BOLD, STYLE_ITALIC } from './cells.js';
 
@@ -21,6 +22,13 @@ export interface GlyphSlot {
   sh: number;
 }
 
+export interface GlyphPlace {
+  font: string;
+  dx: number;
+  dy: number;
+  maxWidth?: number;
+}
+
 export interface GlyphAtlasOptions {
   /** Cell size in device pixels. */
   cellWidth: number;
@@ -29,6 +37,10 @@ export interface GlyphAtlasOptions {
   baseline: number;
   /** CSS font shorthand at device-pixel size for the given style flags. */
   font: (flags: number) => string;
+  /** Font, offset from the cell's left edge and baseline, and squeeze width of a glyph, in device pixels. */
+  place?: (text: string, flags: number, wide: boolean) => GlyphPlace;
+  /** Attached to this element (hidden), pages see fonts WebKit hides from a detached canvas. */
+  host?: HTMLElement;
   /** Square page edge in device pixels. Default 1024. */
   pageSize?: number;
   /** Pages before the atlas starts over. Default 4. */
@@ -51,7 +63,7 @@ const KEY_WIDE = 2 ** 23;
 
 export class GlyphAtlas {
   readonly stats: GlyphAtlasStats = { entries: 0, pages: 0, hits: 0, misses: 0, resets: 0 };
-  private readonly opts: Required<GlyphAtlasOptions>;
+  private readonly opts: Required<Omit<GlyphAtlasOptions, 'place' | 'host'>> & Pick<GlyphAtlasOptions, 'place' | 'host'>;
   private pages: HTMLCanvasElement[] = [];
   private ctx: CanvasRenderingContext2D | null = null;
   private shelfX = 0;
@@ -113,6 +125,7 @@ export class GlyphAtlas {
     for (const page of this.pages) {
       page.width = 0;
       page.height = 0;
+      page.remove();
     }
     this.pages = [];
     this.ctx = null;
@@ -125,6 +138,10 @@ export class GlyphAtlas {
     const page = document.createElement('canvas');
     page.width = page.height = this.opts.pageSize;
     this.pages.push(page);
+    if (this.opts.host) {
+      page.style.display = 'none';
+      this.opts.host.append(page);
+    }
     this.ctx = page.getContext('2d')!;
     this.ctx.textBaseline = 'alphabetic';
     this.shelfX = this.shelfY = 0;
@@ -162,13 +179,16 @@ export class GlyphAtlas {
     ctx.rect(x, y, sw, cellHeight);
     ctx.clip();
     ctx.clearRect(x, y, sw, cellHeight);
-    ctx.font = this.opts.font(flags);
     ctx.fillStyle = fg;
-    // Fallback fonts: squeeze a too-wide glyph into its cells, centre a
-    // narrow one inside a wide cell. Width of the cell itself is the VT's.
-    const ink = ctx.measureText(text).width;
-    const dx = wide && ink < sw ? Math.floor((sw - ink) / 2) : 0;
-    ctx.fillText(text, x + dx, y + baseline, sw);
+    let at = this.opts.place?.(text, flags, wide);
+    if (!at) {
+      ctx.font = this.opts.font(flags);
+      const ink = ctx.measureText(text).width;
+      at = { font: ctx.font, dx: wide && ink < sw ? Math.floor((sw - ink) / 2) : 0, dy: 0, maxWidth: sw };
+    }
+    ctx.font = at.font;
+    if (at.maxWidth === undefined) ctx.fillText(text, x + at.dx, y + baseline + at.dy);
+    else ctx.fillText(text, x + at.dx, y + baseline + at.dy, at.maxWidth);
     ctx.restore();
     this.stats.entries++;
     return { page, sx: x, sy: y, sw, sh: cellHeight };

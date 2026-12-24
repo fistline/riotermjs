@@ -4,10 +4,10 @@
 // and later frames copy it; the atlas starts over when font, dpr or theme
 // change. Widths are the VT's (wide = 2 cells); nothing re-measures cells.
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CanvasRenderer, GlyphAtlas, RemoteScreen } from '../src/remote-entry.js';
-import { installRecordingContext, type DrawCall } from './canvas-context.js';
+import { RecordingContext, installRecordingContext, type DrawCall } from './canvas-context.js';
 import { cursorAt, wireFrame, type LooseLine } from './wire-frames.js';
 
 const cursor = { ...cursorAt(), visible: false };
@@ -20,11 +20,19 @@ const run = (x: number, text: string, extra: Record<string, unknown> = {}) => ({
 });
 
 // Calls on the renderer's band canvases vs on atlas pages.
-const onScreen = (c: DrawCall) => !!c.canvas && c.canvas.parentElement !== null;
+const onScreen = (c: DrawCall) => !!c.canvas && c.canvas.parentElement !== null && c.canvas.style.display !== 'none';
 const on = (calls: DrawCall[], _canvas: HTMLCanvasElement, op: DrawCall['op']) =>
   calls.filter((c) => c.op === op && onScreen(c));
 const offMain = (calls: DrawCall[], _canvas: HTMLCanvasElement, op: DrawCall['op']) =>
   calls.filter((c) => c.op === op && !onScreen(c));
+
+/** Copies whose page was already dropped when they were drawn. */
+let drawnFromEmptyPage = 0;
+const drawImage = RecordingContext.prototype.drawImage;
+RecordingContext.prototype.drawImage = function (this: RecordingContext, ...a: unknown[]) {
+  if ((a[0] as HTMLCanvasElement).width === 0) drawnFromEmptyPage++;
+  drawImage.apply(this, a);
+};
 
 let disposers: Array<() => void> = [];
 afterEach(() => {
@@ -75,8 +83,8 @@ describe("glyph atlas (glyphCache: 'atlas')", () => {
     const calls = ctx.take();
     const raster = offMain(calls, r.canvas, 'fillText');
     expect(raster.map((c) => c.args[0])).toEqual(['한', '🚀', family, 'e\u0301']);
-    // maxWidth of a wide rasterisation is two cells (device px, dpr 1).
-    expect(raster.slice(0, 3).map((c) => c.args[3])).toEqual([cw * 2, cw * 2, cw * 2]);
+    // Placed as on the canvas: the wide ones by size, letters squeezed to the cell.
+    expect(raster.slice(0, 3).map((c) => c.args[3])).toEqual([undefined, undefined, undefined]);
     expect(raster[3].args[3]).toBe(cw);
     // Copies land on cells 0, 2, 4 (two wide) and 6.
     const copies = on(calls, r.canvas, 'drawImage');
@@ -88,9 +96,9 @@ describe("glyph atlas (glyphCache: 'atlas')", () => {
     ]);
   });
 
-  it('centres a narrower fallback glyph in a wide cell and squeezes a wider one', () => {
+  it('fits a wide glyph into its slot: a narrow one is centred, a wider one is made smaller', () => {
     const ctx = installRecordingContext();
-    ctx.textWidth = (t) => (t === '한' ? 10 : t === '日' ? 40 : 8.4);
+    ctx.textWidth = (t, px) => (t === '한' ? 0.7 * px : t === '日' ? 2 * px : 0.6 * px);
     const s = new RemoteScreen(10, 1);
     const r = new CanvasRenderer(s, { glyphCache: 'atlas' });
     disposers.push(() => r.dispose());
@@ -98,11 +106,27 @@ describe("glyph atlas (glyphCache: 'atlas')", () => {
     r.render();
     const raster = offMain(ctx.take(), r.canvas, 'fillText');
     const slot = r.cellWidth * 2;
-    const han = raster.find((c) => c.args[0] === '한')!;
-    const ri = raster.find((c) => c.args[0] === '日')!;
-    // Slot x is the shelf position; the ink offset is what was added to it.
-    expect((han.args[1] as number) - (ri.args[1] as number) + slot).toBe(Math.floor((slot - 10) / 2));
-    expect(ri.args[3]).toBe(slot);
+    const [han, ri] = raster;
+    expect(han.font).toMatch(/^16.8px /);
+    expect(han.args[1]).toBeCloseTo((slot - 0.7 * 16.8) / 2, 5);
+    expect(ri.font).toMatch(/^8px /);
+    expect(ri.args[1]).toBe(slot); // its slot starts after the first one
+  });
+
+  it('a glyph is asked from the atlas when it is drawn: filling it up mid-row loses nothing', () => {
+    const ctx = installRecordingContext();
+    const s = new RemoteScreen(40, 1);
+    const r = new CanvasRenderer(s, { glyphCache: 'atlas' });
+    disposers.push(() => r.dispose());
+    const opts = (r as unknown as { atlas: { opts: { pageSize: number; maxPages: number } } }).atlas.opts;
+    Object.assign(opts, { pageSize: 64, maxPages: 1 });
+    s.apply(snap([{ y: 0, runs: [run(0, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN')] }], 40, 1));
+    r.render();
+    // Every copy came from a page that still had its glyph (a dropped page is 0 px wide).
+    const copies = on(ctx.take(), r.canvas, 'drawImage');
+    expect(copies).toHaveLength(40);
+    expect(r.atlasStats()!.resets).toBeGreaterThan(0);
+    expect(drawnFromEmptyPage).toBe(0);
   });
 
   it('dims by alpha at copy time, not by a second entry', () => {
@@ -176,7 +200,7 @@ describe("glyph runs (glyphCache: 'runs-atlas', and the 'runs' default)", () => 
       ['ab cd', 0],
       ['ef', r.cellWidth * 5],
     ]);
-    // 8.4px advance in a 9px cell: 0.6px of spacing per glyph.
+    // 8.4px advance in an 8px cell: 0.4px less per glyph.
     expect(texts[0].letterSpacing).toBe(`${r.cellWidth - 8.4}px`);
   });
 
@@ -194,10 +218,11 @@ describe("glyph runs (glyphCache: 'runs-atlas', and the 'runs' default)", () => 
     expect(offMain(calls, r.canvas, 'fillText').map((c) => c.args[0])).toEqual(['λ', '한', 'e\u0301']);
     expect(on(calls, r.canvas, 'drawImage').map((c) => c.args[5])).toEqual([r.cellWidth * 2, r.cellWidth * 5, r.cellWidth * 8]);
     // Measured once per code point and face: a second frame measures nothing new.
-    const measured = (r as unknown as { runSafe: Map<number, boolean> }).runSafe.size;
+    const measure = vi.spyOn(RecordingContext.prototype, 'measureText');
     r.invalidate();
     r.render();
-    expect((r as unknown as { runSafe: Map<number, boolean> }).runSafe.size).toBe(measured);
+    expect(measure).not.toHaveBeenCalled();
+    measure.mockRestore();
   });
 
   it('without canvas letterSpacing (and a fractional advance) it falls back to one glyph per cell', () => {
@@ -261,7 +286,7 @@ describe('canvas bands', () => {
 });
 
 describe("default glyph path ('runs')", () => {
-  it('runs for primary-font glyphs, one fillText per wide/cluster glyph, no atlas', () => {
+  it('runs for primary-font glyphs, then the wide and cluster glyphs, no atlas', () => {
     const ctx = installRecordingContext();
     const s = new RemoteScreen(12, 1);
     const r = new CanvasRenderer(s);
@@ -271,8 +296,8 @@ describe("default glyph path ('runs')", () => {
     const calls = ctx.take();
     expect(on(calls, r.canvas, 'fillText').map((c) => [c.args[0], c.letterSpacing])).toEqual([
       ['ab', `${r.cellWidth - 8.4}px`],
-      ['한', '0px'],
       ['cd', `${r.cellWidth - 8.4}px`],
+      ['한', expect.any(String)],
       ['e\u0301', '0px'],
     ]);
     expect(calls.filter((c) => c.op === 'drawImage')).toEqual([]);

@@ -102,15 +102,15 @@ describe('font weight and letter spacing', () => {
 
   it('letter spacing widens the cell; glyph runs snap to the wider cell', () => {
     const { h, ctx } = mount();
-    expect(h.renderer.cellWidth).toBe(9); // ceil(8.4)
+    expect(h.renderer.cellWidth).toBe(8); // round(8.4)
     h.setOptions({ letterSpacing: 2 });
-    expect(h.renderer.cellWidth).toBe(11); // ceil(8.4 + 2)
+    expect(h.renderer.cellWidth).toBe(10); // round(8.4 + 2)
     h.apply(snapshot(['abc', '', '', '']));
     h.renderer.render();
     const run = ctx.take().find((c) => c.op === 'fillText' && c.args[0] === 'abc')!;
-    expect(parseFloat(run.letterSpacing)).toBeCloseTo(11 - 8.4, 5);
+    expect(parseFloat(run.letterSpacing)).toBeCloseTo(10 - 8.4, 5);
     const mounted = mount({ letterSpacing: -1 });
-    expect(mounted.h.renderer.cellWidth).toBe(8); // ceil(8.4 - 1)
+    expect(mounted.h.renderer.cellWidth).toBe(7); // round(8.4 - 1)
   });
 
   it('a wider cell re-fits the owner grid (fewer columns in the same box)', () => {
@@ -119,7 +119,7 @@ describe('font weight and letter spacing', () => {
     Object.defineProperty(parent, 'clientWidth', { value: 99, configurable: true });
     Object.defineProperty(parent, 'clientHeight', { value: 100, configurable: true });
     h.setOptions({ letterSpacing: 2 });
-    expect(resizes.at(-1)?.[0]).toBe(Math.floor(99 / 11));
+    expect(resizes.at(-1)?.[0]).toBe(Math.floor(99 / 10));
   });
 });
 
@@ -342,7 +342,7 @@ describe('a padded parent', () => {
   it('the owner fits the parent’s content box (client size less CSS padding)', () => {
     const resizes: Array<[number, number]> = [];
     const { h, parent } = mount({ onResize: (c, r) => resizes.push([c, r]) }, { padding: '10px 9px 5px 9px' });
-    Object.defineProperty(parent, 'clientWidth', { value: 9 * 12 + 18, configurable: true });
+    Object.defineProperty(parent, 'clientWidth', { value: h.renderer.cellWidth * 12 + 18, configurable: true });
     Object.defineProperty(parent, 'clientHeight', { value: h.renderer.cellHeight * 5 + 15, configurable: true });
     h.setFont({ fontSize: 14 }); // re-fit now (ResizeObserver does not fire in happy-dom)
     expect(resizes.at(-1)).toEqual([12, 5]);
@@ -351,10 +351,10 @@ describe('a padded parent', () => {
   it('a padding change is read on the next box change (ResizeObserver / font), not cached from mount', () => {
     const resizes: Array<[number, number]> = [];
     const { h, parent } = mount({ onResize: (c, r) => resizes.push([c, r]) });
-    Object.defineProperty(parent, 'clientWidth', { value: 9 * 12 + 18, configurable: true });
+    Object.defineProperty(parent, 'clientWidth', { value: h.renderer.cellWidth * 12 + 18, configurable: true });
     Object.defineProperty(parent, 'clientHeight', { value: h.renderer.cellHeight * 5 + 15, configurable: true });
     h.setFont({ fontSize: 14 });
-    expect(resizes.at(-1)).toEqual([14, 5]); // no padding: 126 / 9
+    expect(resizes.at(-1)).toEqual([14, 5]); // no padding: 114 / 8
     parent.style.padding = '10px 9px 5px 9px';
     h.setFont({ fontSize: 14 });
     expect(resizes.at(-1)).toEqual([12, 5]);

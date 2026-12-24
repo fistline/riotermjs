@@ -24,6 +24,8 @@
 //  - Some Windows IMEs (Sogou) finish with insertText instead of
 //    compositionend; that commits only inside a real composition.
 
+import { isWideCodepoint } from './glyph-fit.js';
+
 export interface InputSink {
   /** A keydown/keyup outside IME composition. Return true when consumed. */
   key(event: KeyboardEvent): boolean;
@@ -252,23 +254,6 @@ const ECHO_MS = 500;
 
 type CellRect = { x: number; y: number; height: number };
 
-/** East Asian Wide/Fullwidth ranges a commit is likely to hold (coarse; outside them = unsure). */
-function isWideCodepoint(cp: number): boolean {
-  return (
-    (cp >= 0x1100 && cp <= 0x115f) || // Hangul Jamo, leading consonants (medial/final are width 0)
-    (cp >= 0x2e80 && cp <= 0x303e) || // CJK radicals .. CJK symbols and punctuation
-    (cp >= 0x3041 && cp <= 0x33ff) || // Kana, Bopomofo, Hangul Compatibility Jamo .. CJK Compatibility
-    (cp >= 0x3400 && cp <= 0x4dbf) || // CJK Extension A
-    (cp >= 0x4e00 && cp <= 0x9fff) || // CJK Unified Ideographs
-    (cp >= 0xa960 && cp <= 0xa97f) || // Hangul Jamo Extended-A
-    (cp >= 0xac00 && cp <= 0xd7a3) || // Hangul Syllables
-    (cp >= 0xf900 && cp <= 0xfaff) || // CJK Compatibility Ideographs
-    (cp >= 0xfe30 && cp <= 0xfe4f) || // CJK Compatibility Forms
-    (cp >= 0xff01 && cp <= 0xff60) || // Fullwidth Forms
-    (cp >= 0xffe0 && cp <= 0xffe6)
-  );
-}
-
 /**
  * Cells a program's echo of `text` advances the cursor, or null when that is
  * not certain (controls, combining marks, emoji, ambiguous width): then the
@@ -328,6 +313,8 @@ export class PreeditOverlay {
   composing: () => boolean = () => false;
   /** The painted cursor cell (container px). Set by the mount; read when a prediction expires. */
   cursor: () => CellRect | undefined = () => undefined;
+  /** Picture of the preedit, drawn like committed text. Set by the mount; without it the text is shown in the page font. */
+  paint: ((text: string) => HTMLCanvasElement | undefined) | undefined;
 
   constructor(
     private textarea: HTMLTextAreaElement,
@@ -417,8 +404,11 @@ export class PreeditOverlay {
     const cells = echoCells(text);
     if (cells === null || !(cellWidth > 0)) return;
     const base = this.caret(cursor); // a commit before the previous one's echo
-    if (Math.round(base.x / cellWidth) + cells >= cols) return;
-    const to = { x: base.x + cells * cellWidth, y: base.y, height: base.height };
+    const col = Math.round(base.x / cellWidth) + cells;
+    if (col >= cols) return;
+    // The renderer places the cursor at column * width: the same product, so that caret() finds it (a sum of
+    // fractional widths differs in the last bits).
+    const to = { x: col * cellWidth, y: base.y, height: base.height };
     const prev = this.expected;
     clearTimeout(prev?.timer);
     const timer = setTimeout(() => {
@@ -474,6 +464,12 @@ export class PreeditOverlay {
     }
     this.element.textContent = text;
     this.element.style.display = '';
+    const picture = this.paint?.(text);
+    this.element.style.visibility = picture ? 'hidden' : '';
+    if (!picture) return;
+    // The text stays (hidden) as the content; the picture lies over it.
+    Object.assign(picture.style, { position: 'absolute', left: '0', top: '0', visibility: 'visible' });
+    this.element.appendChild(picture);
   }
 
   dispose(): void {

@@ -115,6 +115,12 @@ export async function open(
   });
   container.appendChild(preedit.element);
   parent.appendChild(container);
+  if (renderer instanceof CanvasRenderer) {
+    // Measured again in the document: WebKit hides user-installed fonts from a detached canvas.
+    renderer.setFont({});
+    preedit.setStyle({ font: renderer.fontCss, lineHeight: renderer.cellHeight });
+    preedit.paint = (text) => renderer.paintText(text, renderer.theme.foreground, renderer.theme.background);
+  }
 
   const disposers: Array<() => void> = [];
   const on = <K extends keyof HTMLElementEventMap>(
@@ -299,11 +305,19 @@ export async function open(
 
   let observer: ResizeObserver | undefined;
   if (options.fit !== false) {
-    observer = new ResizeObserver(() => {
+    const refit = () => {
       renderer.fit(parent.clientWidth, parent.clientHeight);
       preedit.follow(renderer.cursorRect(), true);
-    });
+    };
+    observer = new ResizeObserver(refit);
     observer.observe(parent);
+    if (renderer instanceof CanvasRenderer) {
+      const scaleSub = renderer.onScaleChange(() => {
+        preedit.setStyle({ font: renderer.fontCss, lineHeight: renderer.cellHeight });
+        refit();
+      });
+      disposers.push(() => scaleSub.dispose());
+    }
   }
 
   if (options.autoFocus !== false) textarea.focus();

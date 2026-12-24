@@ -236,6 +236,8 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   Object.assign(container.style, { position: 'relative', overflow: 'hidden' });
   container.appendChild(renderer.element);
   parent.appendChild(container);
+  // Measured again in the document: WebKit hides user-installed fonts from a detached canvas.
+  renderer.setFont({});
 
   const on = <K extends keyof HTMLElementEventMap>(
     el: HTMLElement | Window,
@@ -290,6 +292,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     });
     container.appendChild(preedit.element);
     const overlay = preedit;
+    overlay.paint = (text) => renderer.paintText(text, theme.foreground, theme.background);
 
     const handle = attachInput(
       textarea,
@@ -672,6 +675,14 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     // The box takes the scaled size so overlays (scrollbar) line up.
     Object.assign(container.style, { width: `${w * scale}px`, height: `${h * scale}px` });
   };
+  /** The cell may have another size: re-fit (owner) or re-scale (observer). */
+  const remeasured = () => {
+    preedit?.setStyle({ font: renderer.fontCss, lineHeight: renderer.cellHeight });
+    lastScale = -1;
+    refit();
+  };
+  const scaleSub = renderer.onScaleChange(remeasured);
+  disposers.push(() => scaleSub.dispose());
   const observer = new ResizeObserver(refit);
   observer.observe(parent);
   const updateSub = screen.onUpdate(() => {
@@ -741,9 +752,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     },
     setFont(font) {
       renderer.setFont(font);
-      preedit?.setStyle({ font: renderer.fontCss, lineHeight: renderer.cellHeight });
-      lastScale = -1;
-      refit();
+      remeasured();
     },
     setOptions(next) {
       const defined = Object.fromEntries(Object.entries(next).filter(([, v]) => v !== undefined)) as RemoteLiveOptions;
@@ -756,10 +765,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       const metricsBefore = `${renderer.cellWidth}x${renderer.cellHeight}`;
       renderer.setOptions({ cursorStyle, cursorInactiveStyle, cursorBlink, fontWeight, fontWeightBold, letterSpacing, allowTransparency });
       if (`${renderer.cellWidth}x${renderer.cellHeight}` !== metricsBefore) {
-        // The cell changed size: re-fit (owner) or re-scale (observer), as setFont does.
-        preedit?.setStyle({ font: renderer.fontCss, lineHeight: renderer.cellHeight });
-        lastScale = -1;
-        refit();
+        remeasured();
       }
       if (view.linkModifier !== undefined && lastPointer) updateHover(lastPointer, lastMods);
     },

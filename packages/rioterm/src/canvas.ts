@@ -17,7 +17,9 @@ import {
   type RowDecoration,
   type Snapshot,
 } from './cells.js';
-import { GlyphAtlas, type GlyphAtlasStats } from './glyph-atlas.js';
+import { drawCellGlyph, isCellGlyph } from './cell-glyphs.js';
+import { GlyphAtlas, type GlyphAtlasStats, type GlyphSlot } from './glyph-atlas.js';
+import { GlyphFitter, isWideCodepoint, type GlyphFit } from './glyph-fit.js';
 import type { Overlay, OverlaySource } from './overlay.js';
 import { ColorResolver, defaultTheme, themeExtra, type Theme } from './theme.js';
 
@@ -43,7 +45,7 @@ export interface CanvasRendererOptions {
   fontWeightBold?: FontWeight;
   /**
    * Extra CSS px between cells (may be negative). The cell is the measured
-   * advance plus this, rounded up to a whole pixel; glyph runs snap to it.
+   * advance plus this, rounded to a whole device pixel; glyph runs snap to it.
    * Default 0.
    */
   letterSpacing?: number;
@@ -57,8 +59,9 @@ export interface CanvasRendererOptions {
    * How glyphs reach the canvas.
    *  - 'runs' (default): consecutive primary-font glyphs of one style are
    *    one fillText (advance snapped to the cell with letterSpacing; which
-   *    code points qualify is measured once and cached); wide, cluster and
-   *    fallback-font glyphs are one fillText each.
+   *    code points qualify is measured once and cached), and so are wide
+   *    glyphs of one size; clusters and fallback-font glyphs are one
+   *    fillText each.
    *  - 'runs-atlas': runs, and the other glyphs copied from a per-font/dpr
    *    glyph atlas.
    *  - 'atlas': every glyph copied from the atlas.
@@ -115,6 +118,30 @@ interface Band {
   rows: number;
 }
 
+/** One draw call of a row, in CSS px of the grid. */
+interface Ink {
+  text: string;
+  /** Code point to draw as geometry (cell-glyphs.ts) instead of text; 0 = text. */
+  shape: number;
+  /** Copy from the atlas instead. Asked when it is drawn: a full atlas starts over and drops older slots. */
+  slot?: () => GlyphSlot;
+  /** Left edge of the text, or of the cell for a shape or slot. */
+  x: number;
+  /** Top of the row. */
+  y: number;
+  /** Distance of the baseline from the top of the row. */
+  baseline: number;
+  /** Cells it covers. */
+  cells: number;
+  font: string;
+  gap: string;
+  maxWidth: number | undefined;
+  fg: string;
+  alpha: number;
+  /** Its ink leaves the row. */
+  tall: boolean;
+}
+
 export class CanvasRenderer {
   /** Holds the band canvases; the mount point (see DOMRenderer.element). */
   readonly element: HTMLElement;
@@ -154,7 +181,11 @@ export class CanvasRenderer {
   private focused = true;
   private paused = false;
   private dprQuery: MediaQueryList | undefined;
-  private onDprChange = () => this.remeasure();
+  private scaleListeners: Array<() => void> = [];
+  private onDprChange = () => {
+    this.remeasure();
+    for (const fn of this.scaleListeners) fn();
+  };
   private raf = 0;
   private sub: { dispose(): void };
   private hoverLink: HoverRange | null = null;
@@ -202,23 +233,31 @@ export class CanvasRenderer {
 
   /** Font metrics, measured once per font/dpr (not per frame). */
   private measure(): void {
+    const { fontSize, lineHeight, letterSpacing } = this.opts;
+    const dpr = this.dpr;
     const probe = this.ctx;
     probe.font = this.font();
     const metrics = probe.measureText('W');
-    this.cellWidth = Math.max(1, Math.ceil(metrics.width + this.opts.letterSpacing));
-    this.cellHeight = Math.ceil(this.opts.fontSize * this.opts.lineHeight);
-    this.baseline = Math.round(
-      (this.cellHeight + metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2,
+    // Whole device pixels: cell edges stay sharp, and the cell keeps close to the font's own advance on every display.
+    this.cellWidth = Math.max(1, Math.round((metrics.width + letterSpacing) * dpr)) / dpr;
+    this.cellHeight = Math.max(1, Math.round(fontSize * lineHeight * dpr)) / dpr;
+    // Up: accents need the room above more than descenders the room below.
+    this.baseline =
+      Math.ceil(((this.cellHeight + metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2) * dpr) / dpr;
+    this.fitter = new GlyphFitter(
+      { fontSize, cellWidth: this.cellWidth, cellHeight: this.cellHeight, baseline: this.baseline, dpr },
+      (flags, size) => this.font(flags, size),
+      () => this.ctx,
     );
+    this.letterSpacing = this.measureLetterSpacing();
+    this.spills = [];
     this.resetAtlas();
   }
 
-  /** The atlas is valid for one font, dpr and cell size; drop it when any changes. */
+  /** The atlas is valid for one font, dpr, cell size and theme; drop it when any changes. */
   private resetAtlas(): void {
     this.atlas?.clear();
     this.atlas = null;
-    this.runSafe.clear();
-    this.letterSpacing = this.measureLetterSpacing();
     if (this.opts.glyphCache === 'off' || this.opts.glyphCache === 'runs') return;
     const dpr = this.dpr;
     this.atlas = new GlyphAtlas({
@@ -226,49 +265,25 @@ export class CanvasRenderer {
       cellHeight: Math.round(this.cellHeight * dpr),
       baseline: Math.round(this.baseline * dpr),
       font: (flags) => this.font(flags, this.opts.fontSize * dpr),
+      place: (text, flags, wide) => {
+        const fit = this.fitter.fit(text, text.codePointAt(0)!, flags, wide, false);
+        const maxWidth = fit.maxWidth === undefined ? undefined : fit.maxWidth * dpr;
+        return { font: this.font(flags, fit.size * dpr), dx: fit.dx * dpr, dy: fit.dy * dpr, maxWidth };
+      },
+      host: this.element,
     });
   }
 
-  /** Code point (+ style bits) -> may join a fillText run. Per font/dpr. */
-  private runSafe = new Map<number, boolean>();
+  private fitter!: GlyphFitter;
   /** CSS letter-spacing that snaps the primary advance to the cell; null = runs off. */
   private letterSpacing: string | null = null;
-  private primaryAdvance = 0;
 
   private measureLetterSpacing(): string | null {
     if (this.opts.glyphCache !== 'runs' && this.opts.glyphCache !== 'runs-atlas') return null;
-    const ctx = this.ctx;
-    ctx.font = this.font();
-    this.primaryAdvance = ctx.measureText('W').width;
-    const gap = this.cellWidth - this.primaryAdvance;
+    const gap = this.cellWidth - this.fitter.advance;
     if (Math.abs(gap) < 0.001) return '0px';
     // Without canvas letterSpacing a run would drift off the grid.
-    return 'letterSpacing' in ctx ? `${gap}px` : null;
-  }
-
-  /**
-   * A glyph may join a run when the font draws it at the primary advance
-   * (its own face, not a fallback). Measured once per code point and style;
-   * the cell width itself always comes from the VT.
-   */
-  private canRun(codepoint: number, flags: number): boolean {
-    if (codepoint > 0xffff) return false;
-    const key = codepoint + (flags & STYLE_BOLD ? 0x10000 : 0) + (flags & STYLE_ITALIC ? 0x20000 : 0);
-    let ok = this.runSafe.get(key);
-    if (ok === undefined) {
-      const ctx = this.ctx;
-      const prevFont = ctx.font;
-      // Measure the bare advance: the run's letterSpacing may be applied.
-      const prevSpacing = ctx.letterSpacing;
-      ctx.letterSpacing = '0px';
-      ctx.font = this.font(flags);
-      const w = ctx.measureText(String.fromCodePoint(codepoint)).width;
-      ctx.font = prevFont;
-      ctx.letterSpacing = prevSpacing;
-      ok = Math.abs(w - this.primaryAdvance) < 0.01;
-      this.runSafe.set(key, ok);
-    }
-    return ok;
+    return 'letterSpacing' in this.ctx ? `${gap}px` : null;
   }
 
   /** Glyph cache counters (null when the atlas is off). */
@@ -292,6 +307,16 @@ export class CanvasRenderer {
     this.schedule();
   }
 
+  /**
+   * Called after the display scale changed (window moved to another monitor,
+   * page zoom): the cell was measured again and may have another size, so
+   * the mount fits the grid again.
+   */
+  onScaleChange(fn: () => void): { dispose(): void } {
+    this.scaleListeners.push(fn);
+    return { dispose: () => void (this.scaleListeners = this.scaleListeners.filter((f) => f !== fn)) };
+  }
+
   /** Colours resolved by the host (semantic tokens -> CSS colours). Repaints everything. */
   setTheme(theme: Theme): void {
     this.opts.theme = theme;
@@ -306,7 +331,7 @@ export class CanvasRenderer {
     return this.opts.theme;
   }
 
-  /** Change the font. Cell size is re-measured; the caller re-fits the grid. */
+  /** Change the font (or, with {}, measure it again: it loaded late). The caller re-fits the grid. */
   setFont(font: { fontFamily?: string; fontSize?: number; lineHeight?: number }): void {
     if (font.fontFamily !== undefined) this.opts.fontFamily = font.fontFamily;
     if (font.fontSize !== undefined) this.opts.fontSize = font.fontSize;
@@ -495,13 +520,18 @@ export class CanvasRenderer {
       band.canvas.style.height = `${band.rows * this.cellHeight}px`;
       // Setting width/height resets the context state.
       band.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, -band.row * this.cellHeight * this.dpr);
-      band.ctx.imageSmoothingEnabled = false;
+      // Atlas slots are copied 1:1. Without an atlas it stays on: WebKit draws emoji as images, rough when scaled without it.
+      band.ctx.imageSmoothingEnabled = !this.usesAtlas;
       band.ctx.textBaseline = 'alphabetic';
     });
     this.element.style.width = `${cols * this.cellWidth}px`;
     this.element.style.height = `${rows * this.cellHeight}px`;
     this.ctx = this.bands[0].ctx;
     this.fullRepaint = true;
+  }
+
+  private get usesAtlas(): boolean {
+    return this.opts.glyphCache === 'atlas' || this.opts.glyphCache === 'runs-atlas';
   }
 
   private bandOf(row: number): Band {
@@ -514,8 +544,9 @@ export class CanvasRenderer {
     // A hidden or collapsed container (display: none, zero-sized tab)
     // must not fold the grid down and churn a reflow; wait for space.
     if (width < this.cellWidth || height < this.cellHeight) return;
-    const cols = Math.max(2, Math.floor(width / this.cellWidth));
-    const rows = Math.max(2, Math.floor(height / this.cellHeight));
+    // The epsilon: 880 / 8.8 is 99.99999999999999.
+    const cols = Math.max(2, Math.floor(width / this.cellWidth + 1e-6));
+    const rows = Math.max(2, Math.floor(height / this.cellHeight + 1e-6));
     if (cols !== this.term.options.cols || rows !== this.term.options.rows) {
       this.term.resize(cols, rows);
       this.resizeCanvas();
@@ -628,7 +659,8 @@ export class CanvasRenderer {
     const touched = (rows: [number, number] | null, row: number) =>
       rows !== null && row >= rows[0] && row <= rows[1];
 
-    let painted = 0;
+    // Row -> its draw calls; undefined = the row stays as it is.
+    const paint: Array<Ink[] | undefined> = [];
     for (let row = 0; row < snap.rows; row++) {
       if (
         full ||
@@ -637,10 +669,33 @@ export class CanvasRenderer {
         (selChanged && (touched(sel, row) || touched(this.prevSelRows, row))) ||
         (hoverDirty && (touched(hoverRows, row) || touched(this.prevHoverRows, row)))
       ) {
-        this.renderRow(snap, row, cw, ch, shown && !hasOverlay && row === snap.cursorLine);
-        painted++;
+        paint[row] = this.layoutRow(snap, row);
       }
     }
+    if (!full) {
+      // Ink a changed row had, or will have, outside itself: its neighbours are painted with it.
+      const inky = paint.map((ink, row) => !!ink && (!!this.spills[row]?.length || ink.some((i) => i.tall)));
+      inky.forEach((on, row) => {
+        if (!on) return;
+        if (row > 0) paint[row - 1] ??= this.layoutRow(snap, row - 1);
+        if (row + 1 < snap.rows) paint[row + 1] ??= this.layoutRow(snap, row + 1);
+      });
+    }
+    this.spills.length = snap.rows;
+    let painted = 0;
+    paint.forEach((ink, row) => {
+      if (!ink) return;
+      painted++;
+      this.spills[row] = ink.filter((i) => i.tall);
+    });
+    const cursorRow = shown && !hasOverlay ? snap.cursorLine : -1;
+    for (const band of this.bands) this.paintBand(snap, band, paint, cw, ch);
+    this.carryInk(paint, snap.cols * cw, ch);
+    // Last, over any ink: underlines and the cursor.
+    paint.forEach((_, row) => {
+      this.ctx = this.bandOf(row).ctx;
+      this.paintLines(snap, row, cw, ch, row === cursorRow);
+    });
     this.fullRepaint = false;
     this.prevCursor = { line: snap.cursorLine, col: snap.cursorCol, shown, focused: this.focused };
     this.prevSelRows = sel;
@@ -661,7 +716,6 @@ export class CanvasRenderer {
     const dim = this.predictions?.markStyle !== 'underline';
     for (const cell of overlay.cells) {
       const ctx = (this.ctx = this.bandOf(cell.row).ctx);
-      ctx.font = this.font();
       const x = cell.col * cw;
       const y = cell.row * ch;
       if (cell.erase) {
@@ -670,18 +724,17 @@ export class CanvasRenderer {
         ctx.fillRect(x, y, cw, ch);
         continue;
       }
-      ctx.fillStyle = this.opts.theme.foreground;
-      ctx.globalAlpha = cell.flagged && dim ? 0.6 : 1;
-      ctx.fillText(String.fromCodePoint(cell.codepoint), x, y + this.baseline);
-      ctx.globalAlpha = 1;
+      const fg = this.opts.theme.foreground;
+      this.drawInk(ctx, [this.glyphInk('', cell.codepoint, 0, false, false, cell.col, y, fg, cell.flagged && dim ? 0.6 : 1)]);
       if (cell.flagged && !dim) {
-        ctx.fillRect(x, y + ch - 2, cw, 1);
+        ctx.fillStyle = fg;
+        ctx.fillRect(x, y + ch - 2 * this.line, cw, this.line);
       }
     }
     if (overlay.cursor) {
       const ctx = (this.ctx = this.bandOf(overlay.cursor.row).ctx);
       ctx.fillStyle = this.opts.theme.cursor;
-      ctx.fillRect(overlay.cursor.col * cw, overlay.cursor.row * ch, 2, ch);
+      ctx.fillRect(overlay.cursor.col * cw, overlay.cursor.row * ch, 2 * this.line, ch);
     }
   }
 
@@ -699,24 +752,103 @@ export class CanvasRenderer {
     return undefined;
   }
 
-  private renderRow(snap: Snapshot, row: number, cw: number, ch: number, cursor: boolean): void {
-    this.ctx = this.bandOf(row).ctx;
+  /** Thickness of a thin line: one CSS px on whole device pixels. */
+  private get line(): number {
+    return Math.max(1, Math.round(this.dpr)) / this.dpr;
+  }
+
+  /**
+   * Per row, the text whose ink leaves it (stacked accents, Thai vowels,
+   * descenders at a tight line height), as last painted. A neighbour that
+   * repaints alone puts it back.
+   */
+  private spills: Ink[][] = [];
+
+  /**
+   * Paint the rows of one canvas that need it. Adjacent rows are painted
+   * together in passes (backgrounds, then glyphs), so ink may reach into
+   * the next row; rows that are not painted are clipped out. The order is
+   * the same whether a row is painted alone or with all others: a partial
+   * repaint leaves the pixels of a full one.
+   */
+  private paintBand(snap: Snapshot, band: Band, paint: Array<Ink[] | undefined>, cw: number, ch: number): void {
+    const ctx = (this.ctx = band.ctx);
+    const end = band.row + band.rows;
+    for (let from = band.row; from < end; from++) {
+      if (!paint[from]) continue;
+      let to = from;
+      while (to + 1 < end && paint[to + 1]) to++;
+      const above = from > band.row ? this.spills[from - 1] : undefined;
+      const below = to + 1 < end ? this.spills[to + 1] : undefined;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, from * ch, snap.cols * cw, (to - from + 1) * ch);
+      // WebKit skips a fillText whose line box (font metrics, not ink) misses the bounds of the clip. For the ink of
+      // the rows around, the clip reaches into them left of the canvas, where nothing shows.
+      if (above?.length) ctx.rect(-2, (from - 1) * ch, 1, ch);
+      if (below?.length) ctx.rect(-2, (to + 1) * ch, 1, ch);
+      ctx.clip();
+      for (let row = from; row <= to; row++) this.paintBackground(snap, row, cw, ch);
+      if (above) this.drawInk(ctx, above);
+      for (let row = from; row <= to; row++) this.drawInk(ctx, paint[row]!);
+      if (below) this.drawInk(ctx, below);
+      ctx.restore();
+      from = to;
+    }
+  }
+
+  /** Hidden canvas for {@link carryInk}. */
+  private scratch: HTMLCanvasElement | undefined;
+
+  /**
+   * Ink that crosses from one band to the next. Text outside a canvas is
+   * not drawn at all (see paintBand), so both rows of a border are drawn on
+   * a scratch canvas and the needed half is copied. All are drawn before
+   * the first copy: a copy of a changed canvas is what costs.
+   */
+  private carryInk(paint: Array<Ink[] | undefined>, width: number, ch: number): void {
+    const jobs = this.bands
+      .slice(1)
+      .flatMap(({ row }) => [{ from: row, to: row - 1 }, { from: row - 1, to: row }])
+      .filter(({ from, to }) => paint[to] && this.spills[from]?.length);
+    if (!jobs.length) return;
+    const dpr = this.dpr;
+    const w = Math.round(width * dpr);
+    const h = Math.round(ch * dpr);
+    if (!this.scratch) {
+      this.scratch = document.createElement('canvas');
+      this.scratch.style.display = 'none';
+      this.element.append(this.scratch); // in the document: see GlyphFitter
+    }
+    const canvas = this.scratch;
+    if (canvas.width !== w || canvas.height < 2 * h * jobs.length) {
+      canvas.width = w;
+      canvas.height = 2 * h * jobs.length;
+    }
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, w, canvas.height);
+    jobs.forEach(({ from, to }, i) => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 2 * i * h, w, 2 * h);
+      ctx.clip();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, (2 * i - Math.min(from, to)) * h);
+      this.drawInk(ctx, this.spills[from]);
+      ctx.restore();
+    });
+    jobs.forEach(({ from, to }, i) => {
+      const y = (2 * i + (to > from ? 1 : 0)) * h;
+      this.bandOf(to).ctx.drawImage(canvas, 0, y, w, h, 0, to * ch, w / dpr, h / dpr);
+    });
+  }
+
+  private paintBackground(snap: Snapshot, row: number, cw: number, ch: number): void {
     const ctx = this.ctx;
     const y = row * ch;
     const base = row * snap.cols * CELL_WORDS;
     const theme = this.opts.theme;
     const span = this.selectionSpan(snap, row);
     const decos = this.term.decorations?.(row);
-    // Rows repaint independently, so a tall glyph (emoji, accents) must
-    // not leave ink in a neighbouring row. Atlas slots are cell-sized and
-    // cannot bleed; text drawn with fillText can.
-    const clip = this.opts.glyphCache !== 'atlas';
-    if (clip) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, y, snap.cols * cw, ch);
-      ctx.clip();
-    }
 
     // A translucent background would pile up over the previous paint.
     if (this.opts.allowTransparency) ctx.clearRect(0, y, snap.cols * cw, ch);
@@ -744,10 +876,14 @@ export class CanvasRenderer {
       }
     }
     flushBg(snap.cols);
+  }
 
-    this.drawGlyphs(snap, row, base, cw, ch, span, decos);
-
-    // Lines (underline, strike) in the cell's foreground.
+  /** Underline and strike in the cell's foreground, the hovered link, and the cursor. */
+  private paintLines(snap: Snapshot, row: number, cw: number, ch: number, cursor: boolean): void {
+    const ctx = this.ctx;
+    const y = row * ch;
+    const base = row * snap.cols * CELL_WORDS;
+    const line = this.line;
     for (let col = 0; col < snap.cols; col++) {
       const idx = base + col * CELL_WORDS;
       const flags = snap.cells[idx + 3];
@@ -757,133 +893,200 @@ export class CanvasRenderer {
       const inverse = (flags & STYLE_INVERSE) !== 0;
       ctx.fillStyle = this.colors.resolve(snap.cells[idx + (inverse ? 2 : 1)], !inverse);
       const w = cw * (wide === WIDE_WIDE ? 2 : 1);
-      if (flags & STYLE_ANY_UNDERLINE) ctx.fillRect(col * cw, y + ch - 2, w, 1);
-      if (flags & STYLE_STRIKEOUT) ctx.fillRect(col * cw, y + Math.round(ch / 2), w, 1);
+      if (flags & STYLE_ANY_UNDERLINE) ctx.fillRect(col * cw, y + ch - 2 * line, w, line);
+      if (flags & STYLE_STRIKEOUT) ctx.fillRect(col * cw, y + Math.round((ch / 2) * this.dpr) / this.dpr, w, line);
     }
     const hover = this.hoverSpan(row, snap.cols);
     if (hover) {
-      ctx.fillStyle = theme.foreground;
-      ctx.fillRect(hover[0] * cw, y + ch - 2, (hover[1] - hover[0] + 1) * cw, 1);
+      ctx.fillStyle = this.opts.theme.foreground;
+      ctx.fillRect(hover[0] * cw, y + ch - 2 * line, (hover[1] - hover[0] + 1) * cw, line);
     }
     if (cursor) this.renderCursor(snap, cw, ch);
-    if (clip) ctx.restore();
+  }
+
+  /** One character of a cell, with the size and place its fit gives it. */
+  private glyphInk(
+    cluster: string, cp: number, flags: number, wide: boolean, nextBlank: boolean,
+    col: number, y: number, fg: string, alpha: number,
+  ): Ink & { fit?: GlyphFit } {
+    const x = col * this.cellWidth;
+    const ink = { text: '', shape: 0, x, y, baseline: this.baseline, cells: wide ? 2 : 1, font: '', gap: '0px', maxWidth: undefined, fg, alpha, tall: false };
+    if (!cluster && isCellGlyph(cp)) return { ...ink, shape: cp };
+    const atlas = this.atlas;
+    if (atlas) {
+      return { ...ink, slot: () => (cluster ? atlas.cluster(cluster, flags, fg, wide) : atlas.glyph(cp, flags, fg, wide)) };
+    }
+    const text = cluster || String.fromCodePoint(cp);
+    const fit = this.fitter.fit(text, cp, flags, wide, nextBlank);
+    return {
+      ...ink, text, x: x + fit.dx, baseline: this.baseline + fit.dy, font: this.font(flags, fit.size),
+      gap: `${fit.gap}px`, maxWidth: fit.maxWidth, tall: fit.tall, fit,
+    };
   }
 
   /**
-   * Glyph pass of one row. Runs: consecutive run-safe cells with the same
-   * colour, face and alpha become one fillText (spaces ride along). The
-   * rest (wide, cluster, fallback face) go one by one, from the atlas when
-   * it is on.
+   * Draw calls of one row. Runs: consecutive primary-font cells with the
+   * same colour, face and alpha become one fillText (spaces ride along),
+   * and so do consecutive wide glyphs of one fit. The rest go one by one,
+   * from the atlas when it is on. Text at the primary size comes first:
+   * switching fonts back and forth costs more than the glyphs.
    */
-  private drawGlyphs(
+  private layoutRow(
     snap: Snapshot,
     row: number,
-    base: number,
-    cw: number,
-    ch: number,
-    span: [number, number] | null,
-    decos: RowDecoration[] | undefined,
-  ): void {
-    const ctx = this.ctx;
-    const theme = this.opts.theme;
-    const atlas = this.atlas;
+    clusterText: (row: number, col: number) => string | undefined = (r, c) => this.term.clusterText(r, c),
+    span = this.selectionSpan(snap, row),
+    decos = this.term.decorations?.(row),
+  ): Ink[] {
+    const primary: Ink[] = [];
+    const others: Ink[] = [];
+    const cw = this.cellWidth;
+    const y = row * this.cellHeight;
+    const base = row * snap.cols * CELL_WORDS;
     const runs = this.letterSpacing !== null;
-    const y = row * ch;
-    const ty = y + this.baseline;
-    let currentFont = '';
-    let alpha = 1;
-    let fillStyle = '';
-    // Open run state.
-    let runText = '';
-    let runCol = 0;
-    let runFg = '';
+    // Open run of primary glyphs.
+    let run: Ink | undefined;
     let runFace = -1;
-    let runAlpha = 1;
-    let runEndLen = 0; // runText length up to its last non-space glyph
-    const setFace = (flags: number) => {
-      const font = this.font(flags);
-      if (font !== currentFont) {
-        ctx.font = font;
-        currentFont = font;
-      }
-    };
-    const setAlpha = (a: number) => {
-      if (a !== alpha) {
-        ctx.globalAlpha = a;
-        alpha = a;
-      }
-    };
+    let runEnd = 0; // length up to its last non-space glyph
     const flush = () => {
-      if (runEndLen > 0) {
-        setFace(runFace);
-        setAlpha(runAlpha);
-        if (fillStyle !== runFg) ctx.fillStyle = fillStyle = runFg;
-        ctx.fillText(runText.slice(0, runEndLen), runCol * cw, ty);
-      }
-      runText = '';
-      runEndLen = 0;
+      if (run) run.text = run.text.slice(0, runEnd);
+      run = undefined;
     };
-    if (runs) ctx.letterSpacing = this.letterSpacing!;
+    // Open run of wide glyphs: its draw call and run, last glyph, face and the column it reaches.
+    let wideInk: Ink | undefined;
+    let wideRun = 0;
+    let wideLast = '';
+    let wideFace = -1;
+    let wideEnd = -1;
     for (let col = 0; col < snap.cols; col++) {
       const idx = base + col * CELL_WORDS;
       const word = snap.cells[idx];
       const wide = (word >>> 21) & 0b11;
       if (wide === WIDE_SPACER) {
-        if (runText) flush();
+        flush();
         continue;
       }
       const codepoint = word & 0x1fffff;
       const flags = snap.cells[idx + 3];
       if (codepoint === 0 || codepoint === 32 || flags & STYLE_HIDDEN) {
         // A blank keeps an open run going (it draws nothing either way).
-        if (runText) runText += ' ';
+        if (run) run.text += ' ';
         continue;
       }
       const inverse = (flags & STYLE_INVERSE) !== 0;
       let fg = this.colors.resolve(snap.cells[idx + (inverse ? 2 : 1)], !inverse);
       const deco = decos && this.decoAt(decos, col);
       if (deco?.active) fg = this.extra.searchActiveForeground;
-      if (span && col >= span[0] && col <= span[1]) fg = theme.selectionForeground;
+      if (span && col >= span[0] && col <= span[1]) fg = this.opts.theme.selectionForeground;
       const isWide = wide === WIDE_WIDE;
-      const a = flags & STYLE_DIM ? 0.6 : 1;
+      const alpha = flags & STYLE_DIM ? 0.6 : 1;
       const face = flags & (STYLE_BOLD | STYLE_ITALIC);
       const clusterCell = (word & CELL_HAS_CLUSTER) !== 0;
-      if (runs && !isWide && !clusterCell && this.canRun(codepoint, flags)) {
-        if (runText && (fg !== runFg || face !== runFace || a !== runAlpha)) flush();
-        if (!runText) {
-          runCol = col;
-          runFg = fg;
+      if (runs && !isWide && !clusterCell && !isCellGlyph(codepoint) && this.fitter.isPrimary(codepoint, flags)) {
+        if (run && (fg !== run.fg || face !== runFace || alpha !== run.alpha)) flush();
+        if (!run) {
+          run = {
+            text: '', shape: 0, x: col * cw, y, baseline: this.baseline, cells: 0, font: this.font(flags),
+            gap: this.letterSpacing!, maxWidth: undefined, fg, alpha, tall: false,
+          };
           runFace = face;
-          runAlpha = a;
+          primary.push(run);
         }
-        runText += String.fromCodePoint(codepoint);
-        runEndLen = runText.length;
+        run.text += String.fromCodePoint(codepoint);
+        runEnd = run.text.length;
+        if (!run.tall && this.fitter.isTall(codepoint, flags)) run.tall = true;
         continue;
       }
-      if (runText) flush();
+      flush();
       // A cluster cell's word holds only the base codepoint; draw the
       // full text (ZWJ emoji, decomposed accents) in its place.
-      const cluster = clusterCell ? this.term.clusterText(row, col) : undefined;
-      setAlpha(a);
-      if (atlas) {
-        const slot = cluster
-          ? atlas.cluster(cluster, flags, fg, isWide)
-          : atlas.glyph(codepoint, flags, fg, isWide);
-        // Slots are device pixels; at an integer dpr the copy is 1:1.
-        const dpr = this.dpr;
-        ctx.drawImage(slot.page, slot.sx, slot.sy, slot.sw, slot.sh, col * cw, y, slot.sw / dpr, slot.sh / dpr);
+      const cluster = (clusterCell && clusterText(row, col)) || '';
+      const next = !isWide && col + 1 < snap.cols ? snap.cells[idx + CELL_WORDS] & 0x1fffff : -1;
+      const ink = this.glyphInk(cluster, codepoint, flags, isWide, next === 0 || next === 32, col, y, fg, alpha);
+      const { fit, text } = ink;
+      if (
+        runs && fit?.run && wideInk && fit.run === wideRun && face === wideFace && wideEnd === col &&
+        fg === wideInk.fg && alpha === wideInk.alpha && this.fitter.joins(wideLast, text, flags, fit)
+      ) {
+        wideInk.text += text;
       } else {
-        setFace(flags);
-        if (fillStyle !== fg) ctx.fillStyle = fillStyle = fg;
-        if (runs) ctx.letterSpacing = '0px';
-        // maxWidth keeps a fallback-font glyph inside its cell(s).
-        ctx.fillText(cluster ?? String.fromCodePoint(codepoint), col * cw, ty, cw * (isWide ? 2 : 1));
-        if (runs) ctx.letterSpacing = this.letterSpacing!;
+        others.push((wideInk = ink));
+        wideRun = fit?.run ?? 0;
+        wideFace = face;
       }
+      wideLast = text;
+      wideEnd = col + 2;
     }
-    if (runText) flush();
-    if (runs) ctx.letterSpacing = '0px';
+    flush();
+    return primary.concat(others);
+  }
+
+  private drawInk(ctx: CanvasRenderingContext2D, inks: Ink[]): void {
+    if (!inks.length) return;
+    const dpr = this.dpr;
+    const spacing = this.letterSpacing !== null;
+    // Setting a context property costs even when it does not change.
+    let font = '';
+    let gap = '';
+    let fg = '';
+    let alpha = -1;
+    for (const ink of inks) {
+      if (ink.alpha !== alpha) ctx.globalAlpha = alpha = ink.alpha;
+      if (ink.slot) {
+        // Slots are device pixels: the copy is 1:1.
+        const { page, sx, sy, sw, sh } = ink.slot();
+        ctx.drawImage(page, sx, sy, sw, sh, ink.x, ink.y, sw / dpr, sh / dpr);
+        continue;
+      }
+      if (ink.fg !== fg) ctx.fillStyle = fg = ink.fg;
+      if (ink.shape) {
+        const px = (v: number) => Math.round(v * dpr);
+        drawCellGlyph(ctx, ink.shape, px(ink.x), px(ink.y), px(ink.cells * this.cellWidth), px(this.cellHeight), dpr);
+        continue;
+      }
+      if (spacing && ink.gap !== gap) ctx.letterSpacing = gap = ink.gap;
+      if (ink.font !== font) ctx.font = font = ink.font;
+      const y = ink.y + ink.baseline;
+      if (ink.maxWidth === undefined) ctx.fillText(ink.text, ink.x, y);
+      else ctx.fillText(ink.text, ink.x, y, ink.maxWidth);
+    }
+    if (gap !== '' && gap !== '0px') ctx.letterSpacing = '0px';
     if (alpha !== 1) ctx.globalAlpha = 1;
+  }
+
+  /**
+   * Text that is not in the grid (an IME composition), drawn as the grid
+   * would draw it: undefined when it has nothing to draw.
+   */
+  paintText(text: string, foreground: string, background: string): HTMLCanvasElement | undefined {
+    const clusters = Array.from(new Intl.Segmenter().segment(text), ({ segment }) => ({
+      text: segment,
+      wide: isWideCodepoint(segment.codePointAt(0)!) || /^\p{Emoji_Presentation}/u.test(segment),
+    }));
+    const cols = clusters.reduce((n, c) => n + (c.wide ? 2 : 1), 0);
+    if (!cols) return undefined;
+    const canvas = document.createElement('canvas');
+    canvas.style.display = 'none';
+    this.element.append(canvas); // in the document while it is drawn: see GlyphFitter
+    const { dpr, cellWidth: cw, cellHeight: ch } = this;
+    canvas.width = Math.round(cols * cw * dpr);
+    canvas.height = Math.round(ch * dpr);
+    Object.assign(canvas.style, { width: `${cols * cw}px`, height: `${ch}px` });
+    const ctx = canvas.getContext('2d')!;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = background;
+    ctx.fillRect(0, 0, cols * cw, ch);
+    let col = 0;
+    for (const { text: t, wide } of clusters) {
+      const cp = t.codePointAt(0)!;
+      if (cp > 32) this.drawInk(ctx, [this.glyphInk(t.length > (cp > 0xffff ? 2 : 1) ? t : '', cp, 0, wide, false, col, 0, foreground, 1)]);
+      col += wide ? 2 : 1;
+    }
+    ctx.fillStyle = foreground;
+    ctx.fillRect(0, ch - 2 * this.line, cols * cw, this.line);
+    canvas.remove();
+    canvas.style.display = '';
+    return canvas;
   }
 
   private hoverSpan(row: number, cols: number): [number, number] | null {
@@ -930,19 +1133,20 @@ export class CanvasRenderer {
     idx: number,
     isWide: boolean,
   ): void {
+    const line = this.line;
     switch (style) {
       case 'none':
         return;
       case 'outline':
         ctx.strokeStyle = this.opts.theme.cursor;
-        ctx.lineWidth = 1;
-        ctx.strokeRect(x + 0.5, y + 0.5, cursorW - 1, ch - 1);
+        ctx.lineWidth = line;
+        ctx.strokeRect(x + line / 2, y + line / 2, cursorW - line, ch - line);
         return;
       case 'bar':
-        ctx.fillRect(x, y, 2, ch);
+        ctx.fillRect(x, y, 2 * line, ch);
         return;
       case 'underline':
-        ctx.fillRect(x, y + ch - 2, cursorW, 2);
+        ctx.fillRect(x, y + ch - 2 * line, cursorW, 2 * line);
         return;
       default: {
         ctx.fillRect(x, y, cursorW, ch);
@@ -950,19 +1154,17 @@ export class CanvasRenderer {
         const codepoint = word & 0x1fffff;
         if (codepoint <= 32 || ((word >>> 21) & 0b11) === WIDE_SPACER) return;
         const flags = snap.cells[idx + 3];
-        const cluster = word & CELL_HAS_CLUSTER ? this.term.clusterText(snap.cursorLine, snap.cursorCol) : undefined;
-        const accent = this.extra.cursorAccent;
-        if (this.atlas) {
-          const slot = cluster
-            ? this.atlas.cluster(cluster, flags, accent, isWide)
-            : this.atlas.glyph(codepoint, flags, accent, isWide);
-          const dpr = this.dpr;
-          ctx.drawImage(slot.page, slot.sx, slot.sy, slot.sw, slot.sh, x, y, slot.sw / dpr, slot.sh / dpr);
-        } else {
-          ctx.font = this.font(flags);
-          ctx.fillStyle = accent;
-          ctx.fillText(cluster ?? String.fromCodePoint(codepoint), x, y + this.baseline, cursorW);
-        }
+        if (flags & STYLE_HIDDEN) return;
+        const cluster = (word & CELL_HAS_CLUSTER && this.term.clusterText(snap.cursorLine, snap.cursorCol)) || '';
+        const next = !isWide && snap.cursorCol + 1 < snap.cols ? snap.cells[idx + CELL_WORDS] & 0x1fffff : -1;
+        const ink = this.glyphInk(cluster, codepoint, flags, isWide, next === 0 || next === 32, snap.cursorCol, y, this.extra.cursorAccent, ctx.globalAlpha);
+        // Cut at the block: ink outside it keeps the colour of the text.
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x, y, cursorW, ch);
+        ctx.clip();
+        this.drawInk(ctx, [ink]);
+        ctx.restore();
       }
     }
   }

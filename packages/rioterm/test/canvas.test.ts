@@ -50,17 +50,33 @@ describe('CanvasRenderer', () => {
     term.dispose();
   });
 
-  it('keeps a wide glyph within two cells and covers it with the block cursor', () => {
+  it('fits a wide glyph to its two cells and covers it with the block cursor, drawn the same way', () => {
     const ctx = installRecordingContext();
+    ctx.textWidth = (t, px) => (t === '한' ? 0.9 * px : 0.6 * px);
     const term = makeTerminal({ cols: 20, rows: 2 });
     const renderer = new CanvasRenderer(term, { glyphCache: 'off' });
-    term.write('한\x1b[1;1H');
+    term.write('한a\x1b[1;1H');
     renderer.render();
     const calls = ctx.take();
-    const glyph = calls.find((c) => c.op === 'fillText' && c.args[0] === '한');
-    expect(glyph?.args[3]).toBe(renderer.cellWidth * 2);
+    // 1.2 x 14px is the limit of the enlargement; the rest of the two cells is split left and right.
+    const [glyph, under] = calls.filter((c) => c.op === 'fillText' && c.args[0] === '한');
+    expect(glyph.font).toMatch(/^16.8px /);
+    expect(glyph.args[1]).toBeCloseTo((renderer.cellWidth * 2 - 0.9 * 16.8) / 2, 5);
+    expect([under.font, under.args]).toEqual([glyph.font, glyph.args]);
+    expect(under.fillStyle).not.toBe(glyph.fillStyle);
     const cursor = calls.find((c) => c.op === 'fillRect' && c.fillStyle === defaultTheme.cursor);
     expect(cursor?.args).toEqual([0, 0, renderer.cellWidth * 2, renderer.cellHeight]);
+    renderer.dispose();
+    term.dispose();
+  });
+
+  it('hidden text stays hidden under the block cursor', () => {
+    const ctx = installRecordingContext();
+    const term = makeTerminal({ cols: 20, rows: 2 });
+    const renderer = new CanvasRenderer(term, {});
+    term.write('\x1b[8msecret\x1b[1;1H');
+    renderer.render();
+    expect(ctx.take().filter((c) => c.op === 'fillText')).toEqual([]);
     renderer.dispose();
     term.dispose();
   });
