@@ -271,7 +271,7 @@ export class DOMRenderer {
         col >= this.hoverLink.startCol &&
         col <= this.hoverLink.endCol;
       const inverse = (flags & STYLE_INVERSE) !== 0;
-      let fg = this.colors.resolve(snap.cells[idx + (inverse ? 2 : 1)], !inverse);
+      let fg = this.colors.text(snap.cells[idx + 1], snap.cells[idx + 2], inverse);
       let bg = this.colors.resolve(snap.cells[idx + (inverse ? 1 : 2)], inverse);
       if (selected) {
         fg = this.theme.selectionForeground;

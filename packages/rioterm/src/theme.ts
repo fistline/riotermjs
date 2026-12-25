@@ -34,6 +34,12 @@ export interface Theme {
   searchActiveForeground?: string;
   /** Scrollbar thumb of mounted views. */
   scrollbarThumb?: string;
+  /**
+   * Least contrast (WCAG ratio, 1 to 21) of text against the background of its own cell. Absent: colours are drawn as
+   * they are. One palette colours text and backgrounds alike, so a palette that suits the terminal's background says
+   * nothing about white on red: only the cell does.
+   */
+  minimumContrast?: number;
 }
 
 /** Optional theme keys with their fallbacks, so hosts may pass only the 21 base colours. */
@@ -128,9 +134,47 @@ export function buildPalette(theme: Theme): string[] {
   return palette;
 }
 
+/** What a colour a program picked itself (256 colours, RGB) is held to at most: it is changed only where it is hard to see. */
+const LEAST_FOR_EXACT = 3;
+
+const channels = (css: string): [number, number, number] | undefined => {
+  const hex = /^#([0-9a-f]{6})$/i.exec(css);
+  if (!hex) return undefined;
+  const v = parseInt(hex[1], 16);
+  return [v >> 16, (v >> 8) & 0xff, v & 0xff];
+};
+const luminance = (rgb: readonly number[]): number => {
+  const [r, g, b] = rgb.map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const ratio = (a: number, b: number): number => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+
+/**
+ * `fg` with at least `least` contrast on `bg`, changed no more than that needs. It stays on its side of the background
+ * (white on red stays white) unless even the end of that side is hard to read there. Text in the colour of its
+ * background is hidden on purpose, and a colour that is not `#rrggbb` cannot be judged: both stay.
+ */
+export function readableOn(fg: string, bg: string, least: number): string {
+  const text = channels(fg);
+  const back = channels(bg);
+  if (!text || !back || text.join() === back.join()) return fg;
+  const behind = luminance(back);
+  const own = luminance(text);
+  if (ratio(own, behind) >= least) return fg;
+  const side = own >= behind ? 1 : 0;
+  const end = ratio(side, behind) >= Math.min(least, LEAST_FOR_EXACT) ? side : 1 - side;
+  for (let step = 1; step <= 20; step++) {
+    const mixed = text.map((v) => Math.round(v + (end * 255 - v) * (step / 20)));
+    if (ratio(luminance(mixed), behind) >= least) return `#${mixed.map(hexChannel).join('')}`;
+  }
+  return end ? '#ffffff' : '#000000';
+}
+
 export class ColorResolver {
   readonly theme: Theme;
   private palette: string[];
+  /** Text colour by the packed words of its cell. */
+  private texts = new Map<number, string>();
   /** Packed word (+ fg/bg role bit) -> CSS string; avoids a string per cell per frame. */
   private cache = new Map<number, string>();
 
@@ -148,6 +192,24 @@ export class ColorResolver {
       css = this.resolveUncached(packed, isForeground);
       if (this.cache.size > 4096) this.cache.clear();
       this.cache.set(key, css);
+    }
+    return css;
+  }
+
+  /** The colour of a cell's text, from the cell's two words: readable on the cell's background if the theme asks for it. */
+  text(fgWord: number, bgWord: number, inverse: boolean): string {
+    const word = inverse ? bgWord : fgWord;
+    const least = this.theme.minimumContrast ?? 1;
+    if (least <= 1) return this.resolve(word, !inverse);
+    // Two words of 26 bits and the role fit into the 53 bits of a number.
+    const key = (inverse ? 2 ** 52 : 0) + fgWord * 2 ** 26 + bgWord;
+    let css = this.texts.get(key);
+    if (css === undefined) {
+      const exact = word >>> 24 === COLOR_RGB || (word >>> 24 === COLOR_INDEXED && (word & 0xffffff) > 15);
+      const bg = this.resolve(inverse ? fgWord : bgWord, inverse);
+      css = readableOn(this.resolve(word, !inverse), bg, exact ? Math.min(least, LEAST_FOR_EXACT) : least);
+      if (this.texts.size > 4096) this.texts.clear();
+      this.texts.set(key, css);
     }
     return css;
   }

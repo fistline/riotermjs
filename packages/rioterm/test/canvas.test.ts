@@ -70,6 +70,25 @@ describe('CanvasRenderer', () => {
     term.dispose();
   });
 
+  it('changes the colour of text that is hard to read on its cell, not of the shapes nor of the cell', () => {
+    const ctx = installRecordingContext();
+    const term = makeTerminal({ cols: 20, rows: 1 });
+    const theme = { ...defaultTheme, background: '#1c1c1c', black: '#000000', green: '#0dbc79', white: '#0dbc80' };
+    const renderer = new CanvasRenderer(term, { glyphCache: 'off', cursorBlink: false, theme: { ...theme, minimumContrast: 4.5 } });
+    // White is nearly the green behind it: the letters move, the block next to them does not.
+    term.write('\x1b[37;42mAB\x1b[4mC\x1b[24m█');
+    renderer.render();
+    const calls = ctx.take();
+    const [text] = calls.filter((c) => c.op === 'fillText' && String(c.args[0]).startsWith('A'));
+    expect(text.fillStyle).not.toBe('#0dbc80');
+    const filled = calls.filter((c) => c.op === 'fillRect').map((c) => c.fillStyle);
+    expect(filled).toContain('#0dbc79'); // the cells
+    expect(filled).toContain(text.fillStyle); // the underline goes with its text
+    expect(filled).toContain('#0dbc80'); // the block
+    renderer.dispose();
+    term.dispose();
+  });
+
   it('hidden text stays hidden under the block cursor', () => {
     const ctx = installRecordingContext();
     const term = makeTerminal({ cols: 20, rows: 2 });

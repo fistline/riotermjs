@@ -889,8 +889,7 @@ export class CanvasRenderer {
       if (!(flags & (STYLE_ANY_UNDERLINE | STYLE_STRIKEOUT)) || flags & STYLE_HIDDEN) continue;
       const wide = (snap.cells[idx] >>> 21) & 0b11;
       if (wide === WIDE_SPACER) continue;
-      const inverse = (flags & STYLE_INVERSE) !== 0;
-      ctx.fillStyle = this.colors.resolve(snap.cells[idx + (inverse ? 2 : 1)], !inverse);
+      ctx.fillStyle = this.colors.text(snap.cells[idx + 1], snap.cells[idx + 2], (flags & STYLE_INVERSE) !== 0);
       const w = cw * (wide === WIDE_WIDE ? 2 : 1);
       if (flags & STYLE_ANY_UNDERLINE) ctx.fillRect(col * cw, y + ch - 2 * line, w, line);
       if (flags & STYLE_STRIKEOUT) ctx.fillRect(col * cw, y + Math.round((ch / 2) * this.dpr) / this.dpr, w, line);
@@ -973,7 +972,10 @@ export class CanvasRenderer {
         continue;
       }
       const inverse = (flags & STYLE_INVERSE) !== 0;
-      let fg = this.colors.resolve(snap.cells[idx + (inverse ? 2 : 1)], !inverse);
+      // A shape is part of the picture its neighbours' backgrounds make, not something to read.
+      let fg = isCellGlyph(codepoint)
+        ? this.colors.resolve(snap.cells[idx + (inverse ? 2 : 1)], !inverse)
+        : this.colors.text(snap.cells[idx + 1], snap.cells[idx + 2], inverse);
       const deco = decos && this.decoAt(decos, col);
       if (deco?.active) fg = this.extra.searchActiveForeground;
       if (span && col >= span[0] && col <= span[1]) fg = this.opts.theme.selectionForeground;

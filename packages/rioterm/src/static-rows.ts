@@ -85,7 +85,7 @@ export function renderStaticRows(parent: HTMLElement, input: WireData, options: 
       const inverse = (flags & STYLE_INVERSE) !== 0;
       const fgWord = packColor(run.fg, FG_DEFAULT);
       const bgWord = packColor(run.bg, BG_DEFAULT);
-      const fg = colors.resolve(inverse ? bgWord : fgWord, !inverse);
+      const fg = colors.text(fgWord, bgWord, inverse);
       const bg = colors.resolve(inverse ? fgWord : bgWord, inverse);
       const st = span.style;
       // An <a> without href takes the run's colour, not the UA link colour.

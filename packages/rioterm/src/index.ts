@@ -31,7 +31,7 @@ export type {
 } from './core.js';
 export type { RowDecoration } from './cells.js';
 
-export { ColorResolver, buildPalette, defaultTheme, themeExtra } from './theme.js';
+export { ColorResolver, buildPalette, defaultTheme, readableOn, themeExtra } from './theme.js';
 export type { Theme } from './theme.js';
 
 export * from './keys.js';

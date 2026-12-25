@@ -2,7 +2,7 @@
 // core. For embedders whose VT runs elsewhere (native, over IPC).
 
 export * from './cells.js';
-export { ColorResolver, buildPalette, defaultTheme, themeExtra } from './theme.js';
+export { ColorResolver, buildPalette, defaultTheme, readableOn, themeExtra } from './theme.js';
 export type { Theme } from './theme.js';
 export { CanvasRenderer } from './canvas.js';
 export type { CanvasRendererOptions, CanvasLiveOptions, PaintInfo, HoverRange, CursorStyle, InactiveCursorStyle, FontWeight } from './canvas.js';
