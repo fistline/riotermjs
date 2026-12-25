@@ -65,6 +65,7 @@ export class RecordingContext {
   setTransform(...m: number[]) {
     this.transform = m;
   }
+  scale() {}
   save() {}
   restore() {}
   /** Rectangles of the open path; fill() logs each as a fillRect. */

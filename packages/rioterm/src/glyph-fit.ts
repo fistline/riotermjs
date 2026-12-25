@@ -50,6 +50,8 @@ export interface GlyphFit {
   /** Offset of the first glyph from the left cell edge and from the baseline, CSS px. */
   dx: number;
   dy: number;
+  /** Advance at `size`, before any squeeze. */
+  width: number;
   /** Letter spacing that puts the next glyph of the same `run` on its cells. */
   gap: number;
   /** Squeeze to this width (fillText maxWidth). */
@@ -67,6 +69,38 @@ export interface CellMetrics {
   cellHeight: number;
   baseline: number;
   dpr: number;
+}
+
+export interface CellFont {
+  fontFamily: string;
+  /** CSS px. */
+  fontSize: number;
+  /** Multiple of the font size. */
+  lineHeight: number;
+  letterSpacing: number;
+  fontWeight: 'normal' | 'bold' | number;
+  fontWeightBold: 'normal' | 'bold' | number;
+}
+
+/** CSS font shorthand for a style at a size. */
+export function fontOf(f: CellFont, flags = 0, size = f.fontSize): string {
+  const italic = flags & STYLE_ITALIC ? 'italic ' : '';
+  const w = flags & STYLE_BOLD ? f.fontWeightBold : f.fontWeight;
+  const weight = w === 'normal' || w === 400 ? '' : `${w} `;
+  return `${italic}${weight}${size}px ${f.fontFamily}`;
+}
+
+/** The cell of a font at a display scale. */
+export function measureCell(ctx: CanvasRenderingContext2D, f: CellFont, dpr: number): CellMetrics {
+  ctx.font = fontOf(f);
+  const metrics = ctx.measureText('W');
+  // Whole device pixels: cell edges stay sharp, and the cell keeps close to the font's own advance on every display.
+  const cellWidth = Math.max(1, Math.round((metrics.width + f.letterSpacing) * dpr)) / dpr;
+  const cellHeight = Math.max(1, Math.round(f.fontSize * f.lineHeight * dpr)) / dpr;
+  // Up: accents need the room above more than descenders the room below.
+  const baseline =
+    Math.ceil(((cellHeight + metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2) * dpr) / dpr;
+  return { fontSize: f.fontSize, cellWidth, cellHeight, baseline, dpr };
 }
 
 export class GlyphFitter {
@@ -112,6 +146,11 @@ export class GlyphFitter {
     return fit;
   }
 
+  /** Natural advance of text at the primary size. */
+  widthOf(text: string, flags: number): number {
+    return this.measure(text, this.font(flags)).width;
+  }
+
   private compute(text: string, cp: number, flags: number, wide: boolean, nextBlank: boolean): GlyphFit {
     const { fontSize, cellWidth, cellHeight, baseline, dpr } = this.m;
     const box = cellWidth * (wide ? 2 : 1);
@@ -119,7 +158,7 @@ export class GlyphFitter {
     const single = text.length === (cp > 0xffff ? 2 : 1);
     // WebKit's measured box misses the height of stacked marks (NFD ế).
     const stacked = !single && (text.normalize('NFD').match(/\p{M}/gu)?.length ?? 0) > 1;
-    const natural: GlyphFit = { size: fontSize, dx: 0, dy: 0, gap: 0, maxWidth: box, tall: stacked || this.leavesRow(m), run: 0 };
+    const natural: GlyphFit = { size: fontSize, dx: 0, dy: 0, width: m.width, gap: 0, maxWidth: box, tall: stacked || this.leavesRow(m), run: 0 };
     // In a run it is not squeezed either (letter spacing takes the difference).
     if (single && !wide && this.isPrimary(cp, flags)) return { ...natural, maxWidth: undefined };
     const cjk = wide && isWideCodepoint(cp);
@@ -145,7 +184,7 @@ export class GlyphFitter {
     const tall = stacked || this.leavesRow(s, dy);
     // Only single code points share a fillText: letter spacing could pull a cluster apart.
     const run = cjk && single ? this.runOf(`${size} ${dy} ${gap.toFixed(3)} ${tall}`) : 0;
-    return { size, dy, tall, run, gap: run ? gap : 0, dx: Math.max(0, gap / 2), maxWidth: undefined };
+    return { size, dy, width: s.width, tall, run, gap: run ? gap : 0, dx: Math.max(0, gap / 2), maxWidth: undefined };
   }
 
   /**

@@ -3,15 +3,20 @@
 // the elements. For finished command blocks, transcripts and previews —
 // text that is selectable and copyable by the browser itself.
 //
-// One block element per line (ordered by row id), one span per run with
-// the run's resolved colours; wide cells get a 2ch box so CJK and emoji
-// keep the grid. OSC 8 runs are <a data-uri> with no href: the host
+// Every row is one element of the cell height and keeps the canvas grid:
+// the same measured cell and the same glyph sizes (glyph-fit.ts). The text
+// stays text: letter spacing puts letters on their cells, box characters
+// get their shape (cell-glyphs.ts) as a background picture under
+// transparent text. OSC 8 runs are <a data-uri> with no href: the host
 // decides what a click does (A9 — nothing here navigates).
 
-import { STYLE_BOLD, STYLE_DIM, STYLE_HIDDEN, STYLE_INVERSE, STYLE_ITALIC, STYLE_STRIKEOUT, STYLE_UNDERLINE } from './cells.js';
+import { STYLE_BOLD, STYLE_DIM, STYLE_HIDDEN, STYLE_INVERSE, STYLE_ITALIC, STYLE_STRIKEOUT, STYLE_ANY_UNDERLINE } from './cells.js';
+import type { FontWeight } from './canvas.js';
+import { drawCellGlyph, isCellGlyph } from './cell-glyphs.js';
+import { fontOf, GlyphFitter, measureCell, type CellFont, type CellMetrics } from './glyph-fit.js';
 import { BG_DEFAULT, FG_DEFAULT, packColor, packFlags } from './remote.js';
 import { ColorResolver, defaultTheme, type Theme } from './theme.js';
-import { decodeFrame, runCells, type WireData, type WireLine } from './wire.js';
+import { decodeFrame, runCells, type WireData, type WireFrame, type WireLine, type WireRun } from './wire.js';
 
 export interface StaticRowsOptions {
   theme?: Theme;
@@ -19,6 +24,12 @@ export interface StaticRowsOptions {
   fontSize?: number;
   /** Multiple of the font size. Default 1.3. */
   lineHeight?: number;
+  /** Extra CSS px between cells. Default 0. */
+  letterSpacing?: number;
+  /** Default 'normal'. */
+  fontWeight?: FontWeight;
+  /** Default 'bold'. */
+  fontWeightBold?: FontWeight;
 }
 
 export interface StaticRows {
@@ -29,6 +40,14 @@ export interface StaticRows {
 }
 
 const DEFAULT_FONT = 'ui-monospace, "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace';
+
+/** Nothing is drawn at `col`, where `next` is the run after it. */
+function blankAt(next: WireRun | undefined, col: number): boolean {
+  return !next || next.x > col || (!next.bg && !next.flags && next.text.startsWith(' '));
+}
+
+/** Signs in a row: programming fonts join some of them (-> != ===). */
+const LIGATURE = /([!-/:-@[-`{-~]{2,})/;
 
 /** A line as cells: [text, width] per column start, blanks filling gaps between runs. */
 function lineCells(line: WireLine): Array<[string, number]> {
@@ -44,76 +63,349 @@ function lineCells(line: WireLine): Array<[string, number]> {
   return out;
 }
 
+interface Grid {
+  cell: CellMetrics;
+  /** null without a 2D context: the text is laid out by the browser alone. */
+  fitter: GlyphFitter | null;
+  /** Baseline the browser gives the text of a row, from the row's top. */
+  textBaseline: number;
+}
+
+let probe: HTMLCanvasElement | undefined;
+/** The last grids, by font and display scale: a block that is still growing is drawn many times. */
+const grids = new Map<string, Grid>();
+
+/** Needs `probe` in the document (see GlyphFitter). */
+function gridOf(font: CellFont): Grid {
+  const ctx = probe?.getContext('2d');
+  const { fontSize, lineHeight, letterSpacing } = font;
+  const dpr = globalThis.devicePixelRatio || 1;
+  if (!ctx) {
+    const cell = { fontSize, cellWidth: fontSize * 0.6 + letterSpacing, cellHeight: fontSize * lineHeight, baseline: fontSize, dpr };
+    return { cell, fitter: null, textBaseline: fontSize };
+  }
+  // One letter of each script that has a font file of its own: a file that arrived since changes the key.
+  ctx.font = fontOf(font);
+  const faces = [...'WđếЖѢα한'].map((c) => ctx.measureText(c).width);
+  const key = [fontOf(font), font.fontWeightBold, lineHeight, letterSpacing, dpr, faces].join('|');
+  let grid = grids.get(key);
+  if (!grid) {
+    if (grids.size >= 8) grids.clear();
+    const cell = measureCell(ctx, font, dpr);
+    const { fontBoundingBoxAscent: up = fontSize, fontBoundingBoxDescent: down = 0 } = ctx.measureText('W');
+    const fitter = new GlyphFitter(cell, (flags, size) => fontOf(font, flags, size), () => ctx);
+    grids.set(key, (grid = { cell, fitter, textBaseline: (cell.cellHeight + Math.round(up) - Math.round(down)) / 2 }));
+  }
+  return grid;
+}
+
+/** One cell of box drawing as a picture that repeats along the row. */
+const shapes = new Map<string, string>();
+function shapeOf(cp: number, color: string, { cellWidth, cellHeight, dpr }: CellMetrics): string {
+  const key = [cp, color, cellWidth, cellHeight, dpr].join('|');
+  let url = shapes.get(key);
+  if (url === undefined) {
+    if (shapes.size >= 1024) shapes.clear();
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(cellWidth * dpr);
+    canvas.height = Math.round(cellHeight * dpr);
+    const ctx = canvas.getContext('2d')!;
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = color;
+    drawCellGlyph(ctx, cp, 0, 0, canvas.width, canvas.height, dpr);
+    shapes.set(key, (url = `url(${canvas.toDataURL()})`));
+  }
+  return url;
+}
+
+/**
+ * Browsers cut the width of a piece of text down to a fraction of a pixel (1/64). Spacing a hair wider than
+ * computed keeps the rounding error of the sum from costing one step, piece after piece.
+ */
+const HAIR = 1e-4;
+
+const px = (v: number) => `${+v.toFixed(4)}px`;
+
+/** An element that takes exactly `cells` cells, whatever is in it. */
+function box(cells: number, cell: CellMetrics, text = ''): HTMLElement {
+  const el = document.createElement('span');
+  Object.assign(el.style, {
+    display: 'inline-block', width: px(cells * cell.cellWidth), height: px(cell.cellHeight), verticalAlign: 'top',
+  } satisfies Partial<CSSStyleDeclaration>);
+  el.textContent = text;
+  return el;
+}
+
+/**
+ * The picture of a shape as a custom property of the block (`root`): a
+ * picture set on every element that shows it takes most of the time.
+ */
+function shapeVar(root: HTMLElement, names: Map<string, string>, cp: number, color: string, cell: CellMetrics): string {
+  const key = `${cp} ${color}`;
+  let name = names.get(key);
+  if (!name) {
+    names.set(key, (name = `--rio-shape-${names.size}`));
+    root.style.setProperty(name, shapeOf(cp, color, cell));
+  }
+  return `var(${name})`;
+}
+
+/** What one drawing shares: the grid, the pictures it declared, and one element of each kind to copy (a copy costs a fraction of setting its styles). */
+interface Sheet {
+  grid: Grid;
+  shapes: Map<string, string>;
+  models: Map<string, HTMLElement>;
+}
+
+/** A copy of the element of this kind, made on first use. */
+function copyOf(sheet: Sheet, kind: string, make: () => HTMLElement): HTMLElement {
+  let model = sheet.models.get(kind);
+  if (!model) sheet.models.set(kind, (model = make()));
+  return model.cloneNode(true) as HTMLElement;
+}
+
+/** Text of the primary font. */
+function letters(text: string, sheet: Sheet): Node {
+  if (!LIGATURE.test(text)) return document.createTextNode(text);
+  const out = document.createDocumentFragment();
+  text.split(LIGATURE).forEach((part, i) => {
+    if (!part) return;
+    if (i % 2 === 0) return void out.appendChild(document.createTextNode(part));
+    const signs = copyOf(sheet, 'signs', () => {
+      const model = document.createElement('span');
+      model.style.textRendering = 'auto';
+      return model;
+    });
+    signs.textContent = part;
+    out.appendChild(signs);
+  });
+  return out;
+}
+
+/**
+ * The cells of one run, on the grid. Neighbours that are laid out alike
+ * share an element; text of the primary font needs none.
+ */
+function fillRun(
+  parent: HTMLElement, cells: ReadonlyArray<readonly [string, number]>, flags: number, shape: ((cp: number) => string) | null, nextBlank: boolean, sheet: Sheet,
+): void {
+  const { cell, fitter, textBaseline } = sheet.grid;
+  const { cellWidth, cellHeight, dpr } = cell;
+  // The open element: its kind, text and cells, and what makes it.
+  let kind = '';
+  let text = '';
+  let count = 0;
+  let place: (text: string, cells: number, kind: string) => Node = () => document.createTextNode('');
+  const flush = () => {
+    if (text) parent.appendChild(place(text, count, kind));
+    kind = text = '';
+    count = 0;
+  };
+  const add = (k: string, char: string, width: number, how: typeof place) => {
+    if (k !== kind) flush();
+    kind = k;
+    place = how;
+    text += char;
+    count += width;
+  };
+  const plain: typeof place = (t) => letters(t, sheet);
+
+  cells.forEach(([char, width], i) => {
+    const cp = char.codePointAt(0) ?? 32;
+    const wide = width === 2;
+    const single = char.length === (cp > 0xffff ? 2 : 1);
+    if (!fitter) {
+      if (wide) add(`box ${i}`, char, width, (t, n) => box(n, cell, t));
+      else add('text', char, width, plain);
+      return;
+    }
+    if (single && isCellGlyph(cp)) {
+      const image = shape?.(cp);
+      add(`shape ${image ?? ''}`, char, width, (t, n, k) => {
+        const el = copyOf(sheet, `${n} ${k}`, () => {
+          const model = box(n, cell);
+          Object.assign(model.style, { color: 'transparent', overflow: 'hidden' });
+          if (image) {
+            model.style.backgroundImage = image;
+            model.style.backgroundSize = `${px(cellWidth)} ${px(cellHeight)}`;
+          }
+          return model;
+        });
+        el.textContent = t;
+        return el;
+      });
+      return;
+    }
+    if (!wide && single && fitter.isPrimary(cp, flags)) {
+      add('text', char, width, plain);
+      return;
+    }
+    const next = cells[i + 1];
+    const roomy = !wide && (next ? next[0].trim() === '' : nextBlank);
+    const fit = fitter.fit(char, cp, flags, wide, roomy);
+    if (fit.run) {
+      add(`wide ${fit.run}`, char, width, (t, _n, k) => {
+        const el = copyOf(sheet, k, () => {
+          const model = document.createElement('span');
+          // No height of its own: it must not move the line.
+          Object.assign(model.style, {
+            fontSize: px(fit.size), lineHeight: '0', letterSpacing: px(fit.gap + HAIR), position: 'relative', left: px(fit.dx), top: px(fit.dy),
+          } satisfies Partial<CSSStyleDeclaration>);
+          return model;
+        });
+        el.textContent = t;
+        return el;
+      });
+      return;
+    }
+    if (!wide && fit.maxWidth !== undefined && /^[\p{L}\p{M}\p{Nd}]/u.test(char)) {
+      // A word of another font (Thai, Arabic): the browser shapes it, the box keeps what follows on its cell.
+      add('word', char, width, (t, n) => {
+        const el = box(n, cell, t);
+        el.style.letterSpacing = '0';
+        squeeze(el, (n * cellWidth) / fitter.widthOf(t, flags));
+        return el;
+      });
+      return;
+    }
+    flush();
+    parent.appendChild(copyOf(sheet, `box ${flags} ${width} ${roomy} ${char}`, () => {
+      const el = box(width, cell);
+      const inner = document.createElement('span');
+      // An emoji is centred in the row by its ink, from the canvas' baseline.
+      const dy = fit.dy ? Math.round((fit.dy + cell.baseline - textBaseline) * dpr) / dpr : 0;
+      Object.assign(inner.style, {
+        fontSize: px(fit.size), lineHeight: '0', letterSpacing: '0', position: 'relative', left: px(fit.dx), top: px(dy),
+      } satisfies Partial<CSSStyleDeclaration>);
+      if (fit.maxWidth !== undefined) squeeze(el, fit.maxWidth / fit.width);
+      inner.textContent = char;
+      el.appendChild(inner);
+      return el;
+    }));
+  });
+  flush();
+}
+
+/** Make the content of a box narrower; a scale of 1 or more leaves it alone. */
+function squeeze(el: HTMLElement, scale: number): void {
+  if (!(scale < 1)) return;
+  el.style.transform = `scaleX(${+scale.toFixed(4)})`;
+  el.style.transformOrigin = '0 0';
+}
+
 /**
  * Render the lines of a `rows` or `snapshot` frame (any form decodeFrame
  * takes) into `parent`. Throws WireError when the frame cannot be decoded.
+ * The cell is measured for the fonts loaded and the display scale at this
+ * moment: draw again when either changes.
  */
 export function renderStaticRows(parent: HTMLElement, input: WireData, options: StaticRowsOptions = {}): StaticRows {
   const frame = decodeFrame(input);
   const theme = options.theme ?? defaultTheme;
   const colors = new ColorResolver(theme);
-  const lineHeight = options.lineHeight ?? 1.3;
+  const font: CellFont = {
+    fontFamily: options.fontFamily ?? DEFAULT_FONT,
+    fontSize: options.fontSize ?? 14,
+    lineHeight: options.lineHeight ?? 1.3,
+    letterSpacing: options.letterSpacing ?? 0,
+    fontWeight: options.fontWeight ?? 'normal',
+    fontWeightBold: options.fontWeightBold ?? 'bold',
+  };
+  if (!probe) {
+    probe = document.createElement('canvas');
+    probe.style.display = 'none';
+  }
+  parent.appendChild(probe);
+  try {
+    return render(parent, frame, theme, colors, font, gridOf(font));
+  } finally {
+    probe.remove();
+  }
+}
+
+function render(parent: HTMLElement, frame: WireFrame, theme: Theme, colors: ColorResolver, font: CellFont, grid: Grid): StaticRows {
+  const { cell, fitter } = grid;
+  const { cellHeight } = cell;
+  /** Thickness of an underline, as on the canvas. */
+  const stroke = Math.max(1, Math.round(cell.dpr)) / cell.dpr;
   const links = new Map(frame.links.map((l) => [l.id, l.uri]));
   const lines = [...frame.lines].sort((a, b) => a.id - b.id);
 
   const element = document.createElement('div');
   element.dataset.rioStatic = frame.type;
   Object.assign(element.style, {
-    fontFamily: options.fontFamily ?? DEFAULT_FONT,
-    fontSize: `${options.fontSize ?? 14}px`,
-    lineHeight: String(lineHeight),
+    fontFamily: font.fontFamily,
+    fontSize: `${font.fontSize}px`,
+    fontWeight: String(font.fontWeight),
+    lineHeight: px(cellHeight),
+    letterSpacing: px(fitter ? cell.cellWidth - fitter.advance + HAIR : font.letterSpacing),
+    // Pairs that move together would leave their cells.
+    fontKerning: 'none',
+    // Letter spacing with ligatures takes WebKit six times as long to lay out: only for signs that may have one (letters).
+    textRendering: 'optimizeSpeed',
     color: theme.foreground,
     backgroundColor: theme.background,
     whiteSpace: 'pre',
   } satisfies Partial<CSSStyleDeclaration>);
+  element.style.setProperty('text-spacing-trim', 'space-all');
+
+  const sheet: Sheet = { grid, shapes: new Map(), models: new Map() };
 
   for (const line of lines) {
     const row = document.createElement('div');
     row.dataset.rowId = String(line.id);
     if (line.wrapped) row.dataset.wrapped = '';
     if (line.mark) row.dataset.mark = line.mark;
-    // An empty row still takes its line.
-    row.style.minHeight = `${lineHeight}em`;
+    row.style.height = px(cellHeight); // an empty row too
     let col = 0;
-    for (const run of [...line.runs].sort((a, b) => a.x - b.x)) {
+    const runs = [...line.runs].sort((a, b) => a.x - b.x);
+    runs.forEach((run, i) => {
       if (run.x > col) row.appendChild(document.createTextNode(' '.repeat(run.x - col)));
       col = Math.max(col, run.x);
-      const uri = run.link ? links.get(run.link) : undefined;
-      const span = document.createElement(uri ? 'a' : 'span');
-      if (uri) span.dataset.uri = uri;
+      // Most output is ASCII, which every primary font has.
+      const ascii = !run.widths && /^[ -~]*$/.test(run.text);
+      const cells = ascii ? [] : (runCells(run) ?? []);
+      const width = ascii ? run.text.length : cells.reduce((n, [, w]) => n + w, 0);
       const flags = packFlags(run.flags);
       const inverse = (flags & STYLE_INVERSE) !== 0;
+      const hidden = (flags & STYLE_HIDDEN) !== 0;
       const fgWord = packColor(run.fg, FG_DEFAULT);
       const bgWord = packColor(run.bg, BG_DEFAULT);
       const fg = colors.text(fgWord, bgWord, inverse);
       const bg = colors.resolve(inverse ? fgWord : bgWord, inverse);
+      const uri = run.link ? links.get(run.link) : undefined;
+      const span = document.createElement(uri ? 'a' : 'span');
+      if (uri) span.dataset.uri = uri;
       const st = span.style;
       // An <a> without href takes the run's colour, not the UA link colour.
-      st.color = flags & STYLE_HIDDEN ? 'transparent' : fg;
-      if (bg !== theme.background) st.backgroundColor = bg;
-      if (flags & STYLE_BOLD) st.fontWeight = 'bold';
+      st.color = hidden ? 'transparent' : fg;
+      st.textDecoration = 'none';
+      if (flags & STYLE_BOLD) st.fontWeight = String(font.fontWeightBold);
       if (flags & STYLE_ITALIC) st.fontStyle = 'italic';
       if (flags & STYLE_DIM) st.opacity = '0.6';
-      const deco = [flags & STYLE_UNDERLINE ? 'underline' : '', flags & STYLE_STRIKEOUT ? 'line-through' : ''].filter(Boolean);
-      st.textDecoration = deco.length ? deco.join(' ') : 'none';
-      let text = '';
-      const flush = () => {
-        if (text) span.appendChild(document.createTextNode(text));
-        text = '';
-      };
-      for (const [cell, width] of runCells(run) ?? []) {
-        if (width === 2) {
-          flush();
-          const wide = document.createElement('span');
-          Object.assign(wide.style, { display: 'inline-block', width: '2ch' } satisfies Partial<CSSStyleDeclaration>);
-          wide.textContent = cell;
-          span.appendChild(wide);
-        } else text += cell;
-        col += width;
+      const strokes = hidden ? [] : [
+        ...(flags & STYLE_ANY_UNDERLINE ? [cellHeight - 2 * stroke] : []),
+        ...(flags & STYLE_STRIKEOUT ? [Math.round((cellHeight / 2) * cell.dpr) / cell.dpr] : []),
+      ];
+      if (bg !== theme.background || strokes.length) {
+        // A background and a line cover whole cells, not the height of the font.
+        Object.assign(st, { display: 'inline-block', width: px(width * cell.cellWidth), height: px(cellHeight), verticalAlign: 'top' });
+        if (bg !== theme.background) st.backgroundColor = bg;
+        if (strokes.length) {
+          st.backgroundImage = strokes.map(() => `linear-gradient(${fg}, ${fg})`).join(', ');
+          st.backgroundSize = `100% ${px(stroke)}`;
+          st.backgroundPosition = strokes.map((y) => `0px ${px(y)}`).join(', ');
+          st.backgroundRepeat = 'no-repeat';
+        }
       }
-      flush();
+      // A shape is part of the picture its neighbours' backgrounds make, not something to read.
+      const shapeColor = colors.resolve(inverse ? bgWord : fgWord, !inverse);
+      if (ascii) span.appendChild(letters(run.text, sheet));
+      const shape = hidden ? null : (cp: number) => shapeVar(element, sheet.shapes, cp, shapeColor, cell);
+      fillRun(span, cells, flags & (STYLE_BOLD | STYLE_ITALIC), shape, blankAt(runs[i + 1], col + width) && col + width < frame.cols, sheet);
+      col += width;
       row.appendChild(span);
-    }
+    });
     element.appendChild(row);
   }
   parent.appendChild(element);

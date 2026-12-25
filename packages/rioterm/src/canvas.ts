@@ -19,7 +19,7 @@ import {
 } from './cells.js';
 import { drawCellGlyph, isCellGlyph } from './cell-glyphs.js';
 import { GlyphAtlas, type GlyphAtlasStats, type GlyphSlot } from './glyph-atlas.js';
-import { GlyphFitter, isWideCodepoint, type GlyphFit } from './glyph-fit.js';
+import { fontOf, GlyphFitter, isWideCodepoint, measureCell, type GlyphFit } from './glyph-fit.js';
 import type { Overlay, OverlaySource } from './overlay.js';
 import { ColorResolver, defaultTheme, themeExtra, type Theme } from './theme.js';
 
@@ -233,22 +233,11 @@ export class CanvasRenderer {
 
   /** Font metrics, measured once per font/dpr (not per frame). */
   private measure(): void {
-    const { fontSize, lineHeight, letterSpacing } = this.opts;
-    const dpr = this.dpr;
-    const probe = this.ctx;
-    probe.font = this.font();
-    const metrics = probe.measureText('W');
-    // Whole device pixels: cell edges stay sharp, and the cell keeps close to the font's own advance on every display.
-    this.cellWidth = Math.max(1, Math.round((metrics.width + letterSpacing) * dpr)) / dpr;
-    this.cellHeight = Math.max(1, Math.round(fontSize * lineHeight * dpr)) / dpr;
-    // Up: accents need the room above more than descenders the room below.
-    this.baseline =
-      Math.ceil(((this.cellHeight + metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2) * dpr) / dpr;
-    this.fitter = new GlyphFitter(
-      { fontSize, cellWidth: this.cellWidth, cellHeight: this.cellHeight, baseline: this.baseline, dpr },
-      (flags, size) => this.font(flags, size),
-      () => this.ctx,
-    );
+    const cell = measureCell(this.ctx, this.opts, this.dpr);
+    this.cellWidth = cell.cellWidth;
+    this.cellHeight = cell.cellHeight;
+    this.baseline = cell.baseline;
+    this.fitter = new GlyphFitter(cell, (flags, size) => this.font(flags, size), () => this.ctx);
     this.letterSpacing = this.measureLetterSpacing();
     this.spills = [];
     this.resetAtlas();
@@ -486,10 +475,7 @@ export class CanvasRenderer {
 
   /** All layout runs in CSS px; the context transform carries the dpr. */
   private font(flags = 0, size = this.opts.fontSize): string {
-    const italic = flags & STYLE_ITALIC ? 'italic ' : '';
-    const w = flags & STYLE_BOLD ? this.opts.fontWeightBold : this.opts.fontWeight;
-    const weight = w === 'normal' || w === 400 ? '' : `${w} `;
-    return `${italic}${weight}${size}px ${this.opts.fontFamily}`;
+    return fontOf(this.opts, flags, size);
   }
 
   private addBand(): Band {
