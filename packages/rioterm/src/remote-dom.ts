@@ -58,6 +58,12 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   linkModifier?: LinkModifier;
   /** Detect plain-text URLs. Default true. */
   detectUrls?: boolean;
+  /**
+   * A link only the host can tell (a file that exists), asked where the program and `detectUrls` have none: the
+   * unwrapped line and a place in it. `end` is excluded. Asked again at every look while the modifier is held, so it
+   * answers from what it knows; `refreshLinks()` when it knows more.
+   */
+  findLink?: (text: string, at: number) => { uri: string; start: number; end: number } | undefined;
   /** Clipboard writes go here (copy shortcut, copyOnSelect, copySelection()). Without it nothing is copied. */
   onCopy?: (text: string, range: RowRange | null) => void;
   /** A collapsed fold's line was clicked (setFolds): the host opens it. */
@@ -131,6 +137,8 @@ export interface RemoteHandle {
   readonly composing: boolean;
   /** Host theme (resolved colours). */
   setTheme(theme: Theme): void;
+  /** `findLink` would answer something else now: look again under the pointer. */
+  refreshLinks(): void;
   /** Host font; the owner re-fits its grid. */
   setFont(font: { fontFamily?: string; fontSize?: number; lineHeight?: number }): void;
   /** Change pointer, keyboard, cursor and glyph options in place (no remount, no snapshot). Undefined keys stay. */
@@ -223,6 +231,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     overscan: options.overscan,
     wordSeparators: options.wordSeparators,
     detectUrls: options.detectUrls,
+    findLink: options.findLink,
   });
   const renderer = new CanvasRenderer(screen, options);
   const disposers: Array<() => void> = [];
@@ -400,10 +409,9 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   ) => {
     let link: LinkHit | undefined;
     const overFold = !!at && !!options.onFold && !selecting && !!screen.foldLineAt(renderer.cellAt(at.x, at.y).row);
-    if (at && options.onLink && !selecting && !programOwns(mods)) {
+    if (at && options.onLink && !selecting && !programOwns(mods) && modifierHeld(mods, linkModifier())) {
       const { col, row } = renderer.cellAt(at.x, at.y);
-      const hit = screen.linkAt(row, col);
-      if (hit && modifierHeld(mods, linkModifier())) link = hit;
+      link = screen.linkAt(row, col);
     }
     renderer.setHoverLink(link ? { line: link.line, startCol: link.startCol, endLine: link.endLine, endCol: link.endCol } : null);
     container.style.cursor = link || overFold ? 'pointer' : '';
@@ -503,8 +511,8 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
         options.onFold?.(fold.id, e);
         return;
       }
-      const link = screen.linkAt(row, col);
-      if (link && options.onLink && modifierHeld(e, linkModifier())) options.onLink(link.uri, { kind: link.kind, text: link.text, event: e });
+      const link = options.onLink && modifierHeld(e, linkModifier()) ? screen.linkAt(row, col) : undefined;
+      if (link) options.onLink!(link.uri, { kind: link.kind, text: link.text, event: e });
       return;
     }
     if (options.copyOnSelect) copy();
@@ -768,6 +776,9 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
         remeasured();
       }
       if (view.linkModifier !== undefined && lastPointer) updateHover(lastPointer, lastMods);
+    },
+    refreshLinks() {
+      if (lastPointer) updateHover(lastPointer, lastMods);
     },
     setFolds: (epoch, folds) => screen.setFolds(epoch, folds),
     setSearchMatches: (matches, active) => screen.setSearchMatches(matches, active),

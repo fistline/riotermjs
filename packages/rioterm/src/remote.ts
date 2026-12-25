@@ -167,14 +167,15 @@ export interface SearchMatch {
 /** A link under a viewport cell. Columns inclusive; endLine >= line. */
 export interface LinkHit {
   uri: string;
-  kind: 'osc8' | 'url';
+  kind: 'osc8' | 'url' | 'host';
   line: number;
   startCol: number;
   endLine: number;
   endCol: number;
   /**
    * What the user sees as the link: an OSC 8 link's cell text (joined across
-   * soft wraps where the same target continues), a detected URL's own text.
+   * soft wraps where the same target continues), a detected URL's own text,
+   * the cells of a host's link (`findLink`).
    * A host compares it with `uri` before opening — the program chooses an
    * OSC 8 target freely, so the text may show a different place.
    */
@@ -203,6 +204,14 @@ interface FoldSpan {
   /** Rows hidden by the folds above this one. */
   before: number;
   row: Row;
+}
+
+/** A line as it was before it wrapped, and the addresses in it. */
+interface LogicalLine {
+  text: string;
+  /** The cell of every UTF-16 unit of `text`: row id and column. */
+  pos: Array<[number, number]>;
+  hits: Array<{ start: [number, number]; end: [number, number]; uri: string }>;
 }
 
 /** Where this view looks; restore it with restoreScroll(). */
@@ -251,6 +260,12 @@ export interface RemoteScreenOptions {
   wordSeparators?: string;
   /** Detect plain-text URLs for hover/activation (OSC 8 links always work). Default true. */
   detectUrls?: boolean;
+  /**
+   * A link only the host can tell (a file that exists), asked where the program and `detectUrls` have none: the
+   * unwrapped line and a place in it. `end` is excluded. Asked again at every look while the modifier is held, so it
+   * answers from what it knows; `refreshLinks()` when it knows more.
+   */
+  findLink?: (text: string, at: number) => { uri: string; start: number; end: number } | undefined;
 }
 
 // ---------------------------------------------------------------- screen
@@ -294,6 +309,7 @@ export class RemoteScreen implements RenderSource {
   private overscan: number | undefined;
   private separators: string;
   private detectUrls: boolean;
+  private findLink: RemoteScreenOptions['findLink'];
   private paused = false;
   private stale = false;
   private matches: SearchMatch[] = [];
@@ -308,7 +324,7 @@ export class RemoteScreen implements RenderSource {
   private spans: FoldSpan[] = [];
   /** Bumped on every row store; URL detection caches by it. */
   private gen = 0;
-  private urlCache = new Map<number, { gen: number; hits: Array<{ start: [number, number]; end: [number, number]; uri: string }> }>();
+  private urlCache = new Map<number, LogicalLine & { gen: number }>();
 
   constructor(cols = 80, rows = 24, options: RemoteScreenOptions = {}) {
     this.options = { cols, rows, cellWidth: 9, cellHeight: 18 };
@@ -318,6 +334,7 @@ export class RemoteScreen implements RenderSource {
     this.overscan = options.overscan;
     this.separators = options.wordSeparators ?? DEFAULT_WORD_SEPARATORS;
     this.detectUrls = options.detectUrls ?? true;
+    this.findLink = options.findLink;
   }
 
   /** Characters that end a word for double-click / right-click selection. */
@@ -1197,7 +1214,7 @@ export class RemoteScreen implements RenderSource {
     return this.spans.length === 0 ? top + line : this.idAtPlace(this.placeOf(top) + line);
   }
 
-  /** OSC 8 link, else a detected URL, under a viewport cell. */
+  /** OSC 8 link, else a detected URL, else the host's own, under a viewport cell. */
   linkAt(line: number, col: number): LinkHit | undefined {
     const id = this.rowIdAt(line);
     const row = this.rowsById.get(id);
@@ -1214,21 +1231,27 @@ export class RemoteScreen implements RenderSource {
         text: this.oscLinkText(id, osc),
       };
     }
-    if (!this.detectUrls) return undefined;
+    if (!this.detectUrls && !this.findLink) return undefined;
     const [[startId]] = this.lineBounds(id);
-    const hits = this.urlsOfLine(startId);
+    const { text, pos, hits } = this.logicalLine(startId);
     const at: [number, number] = [id, col];
-    const hit = hits.find((h) => cmp(at, h.start) >= 0 && cmp(at, h.end) <= 0);
-    if (!hit) return undefined;
-    return {
-      uri: hit.uri,
-      kind: 'url',
-      line: this.lineOf(hit.start[0]),
-      startCol: hit.start[1],
-      endLine: this.lineOf(hit.end[0]),
-      endCol: hit.end[1],
-      text: hit.uri,
-    };
+    const found = (kind: 'url' | 'host', uri: string, start: [number, number], end: [number, number], shown: string): LinkHit => ({
+      uri,
+      kind,
+      line: this.lineOf(start[0]),
+      startCol: start[1],
+      endLine: this.lineOf(end[0]),
+      endCol: end[1],
+      text: shown,
+    });
+    const hit = this.detectUrls && hits.find((h) => cmp(at, h.start) >= 0 && cmp(at, h.end) <= 0);
+    if (hit) return found('url', hit.uri, hit.start, hit.end, hit.uri);
+    // The second cell of a wide character is its first one's.
+    let index = pos.findIndex((p) => cmp(p, at) > 0);
+    index = index === -1 ? pos.length - 1 : index - 1;
+    const own = index < 0 ? undefined : this.findLink?.(text, index);
+    if (!own || own.start > index || own.end <= index || own.start < 0 || own.end > pos.length) return undefined;
+    return found('host', own.uri, pos[own.start], pos[own.end - 1], text.slice(own.start, own.end));
   }
 
   /**
@@ -1262,10 +1285,10 @@ export class RemoteScreen implements RenderSource {
     return text.replace(/ +$/, '');
   }
 
-  /** URLs of the logical line starting at `startId`, cached until any row changes. */
-  private urlsOfLine(startId: number) {
+  /** The logical line starting at `startId` and its URLs, cached until any row changes. */
+  private logicalLine(startId: number): LogicalLine {
     const cached = this.urlCache.get(startId);
-    if (cached && cached.gen === this.gen) return cached.hits;
+    if (cached && cached.gen === this.gen) return cached;
     if (this.urlCache.size > 256) this.urlCache.clear();
     const cols = this.options.cols;
     let text = '';
@@ -1281,7 +1304,7 @@ export class RemoteScreen implements RenderSource {
       }
       if (!row.wrapped || id - startId > 16) break;
     }
-    const hits: Array<{ start: [number, number]; end: [number, number]; uri: string }> = [];
+    const hits: LogicalLine['hits'] = [];
     for (const m of text.matchAll(URL_RE)) {
       let uri = m[0].replace(TRAILING, '').replace(PARTICLE, '$1').replace(TRAILING, '');
       // Drop closers that do not close anything inside the URL: "(see https://x.y/a)".
@@ -1295,8 +1318,9 @@ export class RemoteScreen implements RenderSource {
       if (e <= s + 8) continue;
       hits.push({ start: pos[s], end: pos[e], uri });
     }
-    this.urlCache.set(startId, { gen: this.gen, hits });
-    return hits;
+    const line = { gen: this.gen, text, pos, hits };
+    this.urlCache.set(startId, line);
+    return line;
   }
 
   cursorPosition(): { line: number; col: number; visible: boolean } {

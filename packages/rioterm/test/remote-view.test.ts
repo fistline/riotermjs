@@ -206,6 +206,46 @@ describe('links', () => {
     expect(texts).toEqual(['https://e.org/a']);
   });
 
+  it('asks the host only while armed, and only where nothing else is a link', () => {
+    const asked: Array<[string, number]> = [];
+    let known = false;
+    const opened: unknown[] = [];
+    const { h, mouse, container } = mount({
+      cols: 10,
+      onLink: (uri, { kind, text }) => opened.push({ uri, kind, text }),
+      linkModifier: 'ctrl',
+      findLink: (text, at) => {
+        asked.push([text.trimEnd(), at]);
+        const start = text.indexOf('src/');
+        return known && at >= start ? { uri: 'the file', start, end: start + 11 } : undefined;
+      },
+    });
+    const hover = () => (h.renderer as unknown as { hoverLink: unknown }).hoverLink;
+    const move = (row: number, col: number, ctrlKey = true) =>
+      container.dispatchEvent(new MouseEvent('mousemove', {
+        bubbles: true, ctrlKey, clientX: col * h.renderer.cellWidth + 1, clientY: row * h.renderer.cellHeight + 1,
+      }));
+    h.apply(snapshot(0, [], { cols: 10, lines: [lineAt(0, 0, '한 src/a.t', true), lineAt(1, 1, 's:12 x'), lineAt(2, 2, 'http://a.b')] }));
+    move(1, 1, false);
+    expect(asked).toEqual([]);
+    move(1, 1);
+    expect(asked).toEqual([['한 src/a.ts:12 x', 10]]);
+    expect(hover()).toBeNull();
+    known = true;
+    h.refreshLinks();
+    expect(hover()).toMatchObject({ line: 0, startCol: 3, endLine: 1, endCol: 3 });
+    mouse('mousedown', 1, 1, { ctrlKey: true });
+    mouse('mouseup', 1, 1, { ctrlKey: true });
+    expect(opened).toEqual([{ uri: 'the file', kind: 'host', text: 'src/a.ts:12' }]);
+    move(0, 1);
+    expect(asked.at(-1)).toEqual(['한 src/a.ts:12 x', 0]);
+    expect(hover()).toBeNull();
+    const before = asked.length;
+    move(2, 3);
+    expect(asked.length).toBe(before);
+    expect(hover()).toMatchObject({ line: 2, startCol: 0 });
+  });
+
   it('an address ends where the sentence around it goes on', () => {
     const { h } = mount({ cols: 60 });
     const at = (line: string) => {
