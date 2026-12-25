@@ -31,6 +31,10 @@
 //    something ends it. Emptying the field earlier splits it into letters.
 //    The order of the input event and its keydown is not relied on (WebKit
 //    changed it twice in 2026).
+//  - That input method can also go over to compositions. The key that asks
+//    for hanja (Option+Return) then ends the composition first, and the
+//    method reads the syllable back from the field: gone, it gives the key
+//    up. So there too the last syllable stays until something ends it.
 
 import { isWideCodepoint } from './glyph-fit.js';
 
@@ -129,6 +133,8 @@ export function attachInput(
   let ended: { text: string; until: number } | null = null;
   /** The input method shows its list of hanja for the syllable (Option+Return). */
   let choosing = false;
+  /** Something other than a key ends the composition (focus left, the host settles): no key will follow to send a syllable. */
+  let leaving = false;
   let clearCommitted: ReturnType<typeof setTimeout> | undefined;
 
   const showPreedit = (text: string | null) => options.preedit?.(text);
@@ -178,6 +184,7 @@ export function attachInput(
     sink.text(text);
   };
   const settle = () => {
+    leaving = composing;
     if (!syllable) return;
     ended = { text: syllable, until: performance.now() + ENDED_MS };
     sendSyllable();
@@ -228,14 +235,16 @@ export function attachInput(
 
   on('keydown', (e) => {
     flushHeld();
+    leaving = false;
     // With a syllable open WebKit may mark a chord or Escape as the input method's (229): neither writes a letter.
     const command = e.ctrlKey || e.metaKey || (e.key === 'Escape' && !choosing);
     // Shift is part of a syllable (있); a dead key is a letter of its own.
     const modifier = MODIFIER_KEYS.has(e.key) && e.key !== 'Dead';
-    choosing = !!syllable && isImeKey(e) && (e.key === 'Enter' ? e.altKey : choosing && e.key !== 'Escape');
+    choosing = (!!syllable || composing) && isImeKey(e) && (e.key === 'Enter' ? e.altKey : choosing && e.key !== 'Escape');
     if (syllable && !modifier && (command || !isImeKey(e))) {
       // The program does not have the syllable yet: the field takes the key, and the input event says what is left.
-      if (e.key === 'Backspace' && !e.ctrlKey && !e.altKey && !e.metaKey) return;
+      const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
+      if (e.key === 'Backspace' && plain && textarea.selectionEnd === textarea.value.length) return;
       settle();
     } else if (isImeKey(e)) {
       imeKeyDown = true;
@@ -259,9 +268,13 @@ export function attachInput(
   on('compositionstart', () => {
     dropHeld();
     // The input method went over to a composition: it either takes the syllable in (selected) or writes after it.
-    if (textarea.selectionStart === textarea.selectionEnd) sendSyllable();
+    if (textarea.selectionStart === textarea.selectionEnd) {
+      sendSyllable();
+      choosing = false; // The next letter is written: the list of hanja is closed.
+    }
     syllable = '';
     composing = true;
+    leaving = false;
     started = true;
     hadUpdate = false;
     preedit = '';
@@ -277,6 +290,13 @@ export function attachInput(
   on('compositionend', (e) => {
     const text = preedit || e.data || '';
     endComposition();
+    const { value } = textarea;
+    if (isMac() && !leaving && text !== '' && LAST_HANGUL.exec(text)?.[0] === text && value.endsWith(text)) {
+      sent = value.slice(0, -text.length);
+      syllable = text;
+      showPreedit(syllable);
+      return;
+    }
     commit(text);
     sent = textarea.value;
     setTimeout(clearTextarea, 0);

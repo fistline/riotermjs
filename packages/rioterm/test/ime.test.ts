@@ -520,28 +520,126 @@ describe('attachInput — Korean written in place (macOS WebKit)', () => {
   it('a composition after a letter: the letter is sent, unless the composition takes it in', async () => {
     const h = mount();
     ime(h).add('ㅎ');
-    await h.play([{ t: 'start' }, { t: 'update', d: 'ㄱ' }, { t: 'end', d: 'ㄱ' }, { t: 'wait', ms: 1 }]);
-    expect(h.log).toEqual(['text:ㅎ', 'text:ㄱ']);
+    await h.play([{ t: 'start' }, { t: 'update', d: 'の' }, { t: 'end', d: 'の' }, { t: 'wait', ms: 1 }]);
+    expect(h.log).toEqual(['text:ㅎ', 'text:の']);
     expect(h.textarea.value).toBe('');
     ime(h).add('ㅎ');
     h.textarea.setSelectionRange(0, 1);
     await h.play([{ t: 'start' }, { t: 'update', d: '하' }]);
     h.textarea.value = '하';
-    await h.play([{ t: 'end', d: '하' }]);
-    expect(h.log.slice(2)).toEqual(['text:하']);
-    // The next letter comes before the field is emptied: it stays, and only it is new.
+    await h.play([{ t: 'end', d: '하' }, { t: 'wait', ms: 1 }]);
+    // The next letter sends the syllable the composition left; the field keeps both.
     ime(h).add('ㄱ');
-    await h.play([{ t: 'wait', ms: 1 }]);
+    expect(h.log.slice(2)).toEqual(['text:하']);
     expect(h.textarea.value).toBe('하ㄱ');
     ime(h).turn('그').key('Enter', 13);
     expect(h.log.slice(3)).toEqual(['text:그', 'key:keydown:Enter']);
   });
 
-  it('elsewhere a syllable comes finished and is sent at once', () => {
+  /** The input method writes in compositions: what they say is in the field when they end. */
+  async function compose(h: ReturnType<typeof harness>, ...steps: string[]) {
+    const { textarea } = h;
+    const before = textarea.value.slice(0, textarea.selectionStart);
+    await h.play([{ t: 'start' }]);
+    for (const d of steps) {
+      textarea.value = before + d;
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      await h.play([{ t: 'update', d }]);
+    }
+    await h.play([{ t: 'end', d: steps.at(-1)! }, { t: 'wait', ms: 1 }]);
+  }
+
+  it('a syllable stays after its composition: hanja is asked for it, and takes its place', async () => {
+    const h = mount();
+    await compose(h, 'ㅎ', '하', '한');
+    expect(h.log).toEqual([]);
+    expect(h.preedits.at(-1)).toBe('한');
+    expect(h.textarea.value).toBe('한');
+    h.textarea.setSelectionRange(0, 1);
+    await compose(h, '韓');
+    expect(h.log).toEqual(['text:韓']);
+    expect(h.preedits.at(-1)).toBeNull();
+    expect(h.textarea.value).toBe('');
+  });
+
+  it('a syllable of a composition goes out with the next one, or before the key that follows it', async () => {
+    const h = mount();
+    await compose(h, 'ㅎ', '한');
+    await compose(h, 'ㄱ', '글');
+    expect(h.log).toEqual(['text:한']);
+    ime(h).key('Enter', 13);
+    expect(h.log.slice(1)).toEqual(['text:글', 'key:keydown:Enter']);
+    expect(h.textarea.value).toBe('');
+    await compose(h, 'ㄱ', '글');
+    ime(h).back();
+    expect(h.log).toHaveLength(3);
+    expect(h.preedits.at(-1)).toBeNull();
+    // It took in more than the syllable being written: what stood before is gone from the field.
+    ime(h).add('ㄷ').turn('대').add('ㅎ').turn('한');
+    h.textarea.setSelectionRange(0, 2);
+    await compose(h, '한');
+    ime(h).add('ㄱ').key('Enter', 13);
+    expect(h.log.slice(3)).toEqual(['text:대', 'text:한', 'text:ㄱ', 'key:keydown:Enter']);
+  });
+
+  it('WebKit\'s other event order: the list of hanja opens, and the Escape that closes it is not the program\'s', async () => {
+    const h = mount();
+    await h.play([{ t: 'start' }, { t: 'update', d: '한' }]);
+    h.textarea.value = '한';
+    const k = ime(h);
+    k.key('Enter', 229, { altKey: true, isComposing: true });
+    await h.play([{ t: 'end', d: '한' }, { t: 'wait', ms: 1 }]);
+    k.key('Escape', 229);
+    expect(h.log).toEqual([]);
+    expect(h.textarea.value).toBe('한');
+    // Chosen by its number, without a key that says so; the Escape after the next syllable is the program's.
+    k.key('Enter', 229, { altKey: true });
+    h.textarea.setSelectionRange(0, 1);
+    await compose(h, '韓');
+    await compose(h, 'ㄱ', '글');
+    k.key('Escape', 229);
+    expect(h.log.splice(0)).toEqual(['text:韓', 'text:글', 'key:keydown:Escape']);
+    // An arrow left the caret before the syllable: there the field has nothing to delete.
+    await compose(h, '한');
+    h.textarea.setSelectionRange(0, 0);
+    k.key('Backspace', 8);
+    expect(h.log).toEqual(['text:한', 'key:keydown:Backspace']);
+  });
+
+  it('a composition ended by the host or by the focus leaving is sent at once', async () => {
+    const h = mount();
+    await h.play([{ t: 'start' }, { t: 'update', d: '글' }]);
+    h.textarea.value = '글';
+    h.handle.settle();
+    await h.play([{ t: 'end', d: '글' }, { t: 'wait', ms: 1 }]);
+    expect(h.log.splice(0)).toEqual(['text:글']);
+    // The host settled, and the person writes on: it is held as before.
+    await h.play([{ t: 'start' }, { t: 'update', d: '하' }]);
+    h.handle.settle();
+    await h.play([{ t: 'keydown', key: 'ㄴ', keyCode: 229 }, { t: 'update', d: '한' }]);
+    h.textarea.value = '한';
+    await h.play([{ t: 'end', d: '한' }, { t: 'wait', ms: 1 }]);
+    expect(h.log).toEqual([]);
+    h.handle.settle();
+    expect(h.log.splice(0)).toEqual(['text:한']);
+    await h.play([{ t: 'start' }, { t: 'update', d: '한' }]);
+    h.textarea.value = '한';
+    h.textarea.dispatchEvent(new Event('blur'));
+    await h.play([{ t: 'end', d: '한' }, { t: 'wait', ms: 1 }]);
+    expect(h.log).toEqual(['focus:false', 'text:한']);
+    h.textarea.dispatchEvent(new Event('focus'));
+    await compose(h, '글');
+    expect(h.log.slice(2)).toEqual(['focus:true']);
+  });
+
+  it('elsewhere a syllable comes finished and is sent at once', async () => {
     platform('Linux x86_64');
     const h = mount();
     ime(h).input('insertText', '한', 0);
     expect(h.log).toEqual(['text:한']);
+    expect(h.textarea.value).toBe('');
+    await compose(h, '한');
+    expect(h.log.slice(1)).toEqual(['text:한']);
     expect(h.textarea.value).toBe('');
   });
 });
