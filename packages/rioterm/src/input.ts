@@ -20,9 +20,17 @@
 //    compositionstart. Such text is held until the next key event and
 //    dropped if a composition starts in between.
 //  - WKWebView can fire compositionstart on focus with no composition; a
-//    non-IME key before any compositionupdate clears that state.
+//    non-IME key before any compositionupdate clears that state, and on
+//    macOS so does text.
 //  - Some Windows IMEs (Sogou) finish with insertText instead of
 //    compositionend; that commits only inside a real composition.
+//  - Korean on macOS (WebKit) has no composition events: the input method
+//    inserts a letter as text and rewrites it in place on the next key, as
+//    long as it still finds the letter in the field. So the syllable being
+//    written stays in the field and is shown as preedit, and is sent when
+//    something ends it. Emptying the field earlier splits it into letters.
+//    The order of the input event and its keydown is not relied on (WebKit
+//    changed it twice in 2026).
 
 import { isWideCodepoint } from './glyph-fit.js';
 
@@ -48,6 +56,11 @@ export interface InputOptions {
 
 export interface InputHandle {
   readonly composing: boolean;
+  /**
+   * Send the syllable still being written in the field (Korean on macOS). For a host action that writes to the
+   * program without a key in the field: a press of the mouse, a menu.
+   */
+  settle(): void;
   dispose(): void;
 }
 
@@ -66,6 +79,17 @@ export function isCjkChar(data: string): boolean {
     (code >= 0x3040 && code <= 0x30ff) // Hiragana + Katakana
   );
 }
+
+export const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'AltGraph', 'Dead']);
+
+export const isMac = () => /Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? '');
+
+/** The letter or syllable at the end; old Korean writes a syllable as a run of conjoining letters. */
+const LAST_HANGUL =
+  /(?:[\u3131-\u318e\uac00-\ud7a3]|[\u1100-\u115f\ua960-\ua97c]+[\u1160-\u11a7\ud7b0-\ud7c6]*[\u11a8-\u11ff\ud7cb-\ud7fb]*)$/;
+
+/** A syllable written once more this long after the key that ended it is the input method letting go of it. */
+const ENDED_MS = 300;
 
 function isImeKey(e: KeyboardEvent): boolean {
   if (e.isComposing || e.keyCode === 229 || e.key === 'Process' || e.key === 'Unidentified') return true;
@@ -97,6 +121,14 @@ export function attachInput(
   let imeKeyDown = false;
   let held: { text: string; timer: ReturnType<typeof setTimeout> } | null = null;
   let justCommitted: string | null = null;
+  /** The syllable the input method is writing in the field (macOS Korean): shown, not sent. */
+  let syllable = '';
+  /** What stands before it in the field: sent, and left there because the input method reads the field. */
+  let sent = '';
+  /** The syllable a key just ended: the input method may write it once more while letting go of it. */
+  let ended: { text: string; until: number } | null = null;
+  /** The input method shows its list of hanja for the syllable (Option+Return). */
+  let choosing = false;
   let clearCommitted: ReturnType<typeof setTimeout> | undefined;
 
   const showPreedit = (text: string | null) => options.preedit?.(text);
@@ -130,9 +162,59 @@ export function attachInput(
   };
 
   const clearTextarea = () => {
-    if (composing || textarea.value === '') return;
+    if (composing || syllable) return;
+    sent = '';
+    if (textarea.value === '') return;
     options.beforeClear?.();
     textarea.value = '';
+  };
+
+  /** Not {@link commit}: no composition ended, so no echo of one is due, and the same syllable may follow. */
+  const sendSyllable = () => {
+    if (!syllable) return;
+    const text = syllable;
+    syllable = '';
+    sent += text;
+    sink.text(text);
+  };
+  const settle = () => {
+    if (!syllable) return;
+    ended = { text: syllable, until: performance.now() + ENDED_MS };
+    sendSyllable();
+    showPreedit(null);
+    clearTextarea();
+  };
+
+  /**
+   * Text on macOS outside a composition. What happened is read from the field: a rewrite is an insertReplacementText
+   * or, with WebKit's other event order, an insertText over the letter. False: not Korean being written.
+   */
+  const writeInPlace = (ie: InputEvent): boolean => {
+    const { value } = textarea;
+    const fresh = value.startsWith(sent) ? value.slice(sent.length) : (ie.data ?? '');
+    const last = LAST_HANGUL.exec(fresh)?.[0] ?? '';
+    if (!syllable) {
+      // Letting go of the syllable only after the key that ended it. A person types a syllable letter by letter.
+      const again = fresh !== '' && fresh === ended?.text && performance.now() < ended.until;
+      if (again && (ie.inputType === 'insertReplacementText' || /[\uac00-\ud7a3]/.test(fresh))) {
+        ended = null;
+        clearTextarea();
+        return true;
+      }
+      // Many letters at once (dictation) are finished.
+      if (fresh === '' || fresh !== last) return false;
+    }
+    const before = fresh.slice(0, fresh.length - last.length);
+    // A sink that settles the input inside text() must not send the new syllable before the old one.
+    syllable = '';
+    if (before) {
+      sent += before;
+      sink.text(before);
+    }
+    syllable = last;
+    showPreedit(syllable || null);
+    clearTextarea();
+    return true;
   };
 
   const listeners: Array<[string, EventListener]> = [];
@@ -146,7 +228,16 @@ export function attachInput(
 
   on('keydown', (e) => {
     flushHeld();
-    if (isImeKey(e)) {
+    // With a syllable open WebKit may mark a chord or Escape as the input method's (229): neither writes a letter.
+    const command = e.ctrlKey || e.metaKey || (e.key === 'Escape' && !choosing);
+    // Shift is part of a syllable (있); a dead key is a letter of its own.
+    const modifier = MODIFIER_KEYS.has(e.key) && e.key !== 'Dead';
+    choosing = !!syllable && isImeKey(e) && (e.key === 'Enter' ? e.altKey : choosing && e.key !== 'Escape');
+    if (syllable && !modifier && (command || !isImeKey(e))) {
+      // The program does not have the syllable yet: the field takes the key, and the input event says what is left.
+      if (e.key === 'Backspace' && !e.ctrlKey && !e.altKey && !e.metaKey) return;
+      settle();
+    } else if (isImeKey(e)) {
       imeKeyDown = true;
       return;
     }
@@ -167,6 +258,9 @@ export function attachInput(
 
   on('compositionstart', () => {
     dropHeld();
+    // The input method went over to a composition: it either takes the syllable in (selected) or writes after it.
+    if (textarea.selectionStart === textarea.selectionEnd) sendSyllable();
+    syllable = '';
     composing = true;
     started = true;
     hadUpdate = false;
@@ -184,6 +278,7 @@ export function attachInput(
     const text = preedit || e.data || '';
     endComposition();
     commit(text);
+    sent = textarea.value;
     setTimeout(clearTextarea, 0);
   });
 
@@ -200,10 +295,13 @@ export function attachInput(
       case 'insertReplacementText':
         break;
       default:
+        if (syllable && writeInPlace(ie)) return;
         clearTextarea();
         return;
     }
     const data = ie.data ?? '';
+    // The compositionstart was a focus artefact here too.
+    if (composing && !hadUpdate && isMac()) endComposition();
     if (composing) {
       // Sogou-style finish: insertText inside a real composition commits it.
       if (started && ie.inputType === 'insertText') {
@@ -219,6 +317,7 @@ export function attachInput(
       clearTextarea();
       return;
     }
+    if (isMac() && writeInPlace(ie)) return;
     if ((imeKeyDown || ie.isComposing) && isCjkChar(data)) {
       // Possibly a first jamo racing ahead of compositionstart.
       flushHeld();
@@ -230,6 +329,7 @@ export function attachInput(
   });
 
   on('paste', (e) => {
+    settle();
     const text = e.clipboardData?.getData('text');
     if (text) sink.paste(text);
     e.preventDefault();
@@ -238,6 +338,7 @@ export function attachInput(
   on('focus', () => sink.focus?.(true));
   on('blur', () => {
     imeKeyDown = false;
+    settle();
     sink.focus?.(false);
   });
 
@@ -245,6 +346,7 @@ export function attachInput(
     get composing() {
       return composing;
     },
+    settle,
     dispose() {
       dropHeld();
       clearTimeout(clearCommitted);

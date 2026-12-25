@@ -102,6 +102,7 @@ export async function open(
     resize: 'none',
     overflow: 'hidden',
   } satisfies Partial<CSSStyleDeclaration>);
+  textarea.setAttribute('autocomplete', 'off');
   textarea.setAttribute('autocorrect', 'off');
   textarea.setAttribute('autocapitalize', 'off');
   textarea.setAttribute('spellcheck', 'false');
@@ -230,6 +231,7 @@ export async function open(
   on(container, 'mousedown', (e) => {
     if (e.button !== 0) return;
     textarea.focus();
+    input.settle();
     downAt = { x: e.clientX, y: e.clientY };
     const { col, row, sideRight } = renderer.cellAt(e.clientX, e.clientY);
     const kind = e.detail >= 3 ? 'line' : e.detail === 2 ? 'word' : e.altKey ? 'block' : 'simple';

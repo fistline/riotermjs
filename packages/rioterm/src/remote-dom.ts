@@ -15,7 +15,7 @@
 
 import { A11yMirror, type A11yMirrorOptions } from './a11y.js';
 import { CanvasRenderer, type CanvasLiveOptions, type CanvasRendererOptions } from './canvas.js';
-import { attachInput, chordLetter, PreeditOverlay } from './input.js';
+import { attachInput, chordLetter, isMac, MODIFIER_KEYS, PreeditOverlay, type InputHandle } from './input.js';
 import {
   RemoteScreen,
   type Fold,
@@ -133,6 +133,11 @@ export interface RemoteHandle {
   /** A `rows` answer (same as apply() with one). */
   history(frame: WireData): boolean;
   focus(): void;
+  /**
+   * Send the syllable still being written (Korean on macOS; owner). A host calls it before it writes to the program
+   * past this view (a menu's paste) or takes the program away from it (another session, a hidden or closed view).
+   */
+  settleInput(): void;
   /** An input method is composing (owner); hosts hold their own shortcuts meanwhile. False for observers. */
   readonly composing: boolean;
   /** Host theme (resolved colours). */
@@ -175,10 +180,6 @@ function modsOf(e: MouseEvent | KeyboardEvent): Mods {
 function buttonOf(button: number): MouseButton | undefined {
   return button === 0 ? 'left' : button === 1 ? 'middle' : button === 2 ? 'right' : undefined;
 }
-
-const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'AltGraph', 'Dead']);
-
-const isMac = () => /Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? '');
 
 function modifierHeld(m: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>, which: LinkModifier): boolean {
   switch (which) {
@@ -276,7 +277,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
 
   let textarea: HTMLTextAreaElement | undefined;
   let preedit: PreeditOverlay | undefined;
-  let input: { readonly composing: boolean } | undefined;
+  let input: InputHandle | undefined;
   if (owner) {
     const resizeSub = screen.onResize((cols, rows) => options.onResize?.(cols, rows));
     disposers.push(() => resizeSub.dispose());
@@ -289,7 +290,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       // Inheriting the host's emoji font list delays native Hangul commits in WebKitGTK.
       fontFamily: 'ui-sans-serif, system-ui, sans-serif',
     } satisfies Partial<CSSStyleDeclaration>);
-    for (const a of ['autocorrect', 'autocapitalize']) textarea.setAttribute(a, 'off');
+    for (const a of ['autocomplete', 'autocorrect', 'autocapitalize']) textarea.setAttribute(a, 'off');
     textarea.setAttribute('spellcheck', 'false');
     textarea.setAttribute('aria-label', 'Terminal input');
     container.appendChild(textarea);
@@ -350,6 +351,8 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       },
       {
         preedit(text) {
+          // What is being written is not sent yet, so nothing has brought the view back to the live screen.
+          if (text && options.scrollOnInput !== false && !screen.scrollState().follow) screen.scrollToBottom();
           overlay.place(overlay.caret(renderer.cursorRect()));
           overlay.show(text);
         },
@@ -420,6 +423,8 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   on(container, 'mousedown', (e) => {
     if ((e.target as HTMLElement).dataset?.rioScrollbar) return;
     (textarea ?? container).focus();
+    // What the pointer brings about (a paste, the program's own click) comes after what was being written.
+    input?.settle();
     e.preventDefault();
     const { col, row } = renderer.cellAt(e.clientX, e.clientY);
     // A press on scrollback (a collapsed fold too) is the view's: the program has no such line.
@@ -749,6 +754,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     apply: (frame) => screen.apply(frame),
     history: (frame) => screen.history(frame),
     focus: () => (textarea ?? container).focus(),
+    settleInput: () => input?.settle(),
     get composing() {
       return input?.composing ?? false;
     },

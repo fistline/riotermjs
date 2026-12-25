@@ -790,6 +790,70 @@ describe('IME placement: the input textarea follows the cursor', () => {
     expect(ta.style.left).toBe(`${(COLS - 2) * cw}px`);
   });
 
+  describe('Korean written in place (macOS: no composition events)', () => {
+    const inPlace = (opts?: MountRemoteOptions) => {
+      const desc = Object.getOwnPropertyDescriptor(globalThis.navigator, 'platform');
+      Object.defineProperty(globalThis.navigator, 'platform', { value: 'MacIntel', configurable: true });
+      cleanups.push(() => {
+        if (desc) Object.defineProperty(globalThis.navigator, 'platform', desc);
+        else delete (globalThis.navigator as unknown as Record<string, unknown>).platform;
+      });
+      const m = mount(opts);
+      const ta = m.container.querySelector('textarea')!;
+      const overlay = ta.nextElementSibling as HTMLElement;
+      const write = (inputType: string, data: string, keep: number) => {
+        ta.value = ta.value.slice(0, keep) + data;
+        ta.dispatchEvent(new InputEvent('input', { inputType, data }));
+      };
+      const shown = () => [overlay.style.display === 'none' ? null : overlay.firstChild?.textContent, parseFloat(overlay.style.left) / m.h.renderer.cellWidth];
+      return { ...m, ta, write, shown };
+    };
+
+    it('the next syllable is drawn after the one just sent, before and after its echo', () => {
+      const { h, ta, sent, write, shown } = inPlace();
+      h.apply(snapshot(0, ['', '', '', '']));
+      ta.focus();
+      h.apply(prompt(9));
+      h.renderer.render();
+      write('insertText', 'ㅎ', 0);
+      write('insertReplacementText', '한', 0);
+      expect(shown()).toEqual(['한', 9]);
+      write('insertText', 'ㄱ', 1);
+      expect(sent.filter((e) => e.type === 'text')).toEqual([{ type: 'text', data: '한' }]);
+      expect(shown()).toEqual(['ㄱ', 11]);
+      h.apply(prompt(11));
+      h.renderer.render();
+      expect(shown()).toEqual(['ㄱ', 11]);
+      // Output that moves the cursor elsewhere takes what is being written along.
+      h.apply(prompt(3));
+      h.renderer.render();
+      expect(shown()).toEqual(['ㄱ', 3]);
+    });
+
+    it('writing on the history brings the live screen back first; a press of the mouse sends the syllable first', () => {
+      const { h, ta, sent, mouse, write, shown } = inPlace();
+      h.apply(snapshot(6, ['a', 'b', 'c', 'd'], { cursor: cursorAt(3, 5) }));
+      h.renderer.render();
+      h.scrollLines(3);
+      h.renderer.render();
+      expect(h.scrollState().follow).toBe(false);
+      h.apply(prompt(9)); // the program goes on meanwhile, out of view
+      h.renderer.render();
+      write('insertText', 'ㅎ', 0);
+      expect(h.scrollState().follow).toBe(true);
+      expect(shown()).toEqual(['ㅎ', 9]);
+      expect(sent.filter((e) => e.type === 'text')).toEqual([]);
+      mouse('mousedown', 0, 0, { button: 2 });
+      expect(sent.filter((e) => e.type === 'text')).toEqual([{ type: 'text', data: 'ㅎ' }]);
+      expect(shown()[0]).toBeNull();
+      expect(ta.value).toBe('');
+      // A host that writes past the field asks for it.
+      write('insertText', '가', 0);
+      h.settleInput();
+      expect(sent.filter((e) => e.type === 'text').map((e) => e.data)).toEqual(['ㅎ', '가']);
+    });
+  });
+
   it('in-page preedit (compositionstart right after the commit): the preedit is placed at the predicted caret', () => {
     const { h, container } = mount();
     const ta = container.querySelector('textarea')!;

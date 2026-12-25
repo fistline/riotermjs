@@ -5,7 +5,7 @@
 // WebView2). Every committed syllable must reach the sink exactly once
 // and no raw jamo may leak.
 
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { attachInput, open, type InputSink } from '../src/index.js';
 import { echoCells } from '../src/input.js';
@@ -270,6 +270,282 @@ describe('attachInput — composition', () => {
   });
 });
 
+/**
+ * macOS Korean in WebKit: no composition events. The input method inserts a letter and rewrites it in place on the
+ * next key, as long as it finds the letter in the field. The orders below are recordings of the real input method
+ * (xterm.js #6284, WebKit 22626): the input event comes first and its keydown (229) after it.
+ */
+describe('attachInput — Korean written in place (macOS WebKit)', () => {
+  const desc = Object.getOwnPropertyDescriptor(globalThis.navigator, 'platform');
+  const platform = (value: string) => Object.defineProperty(globalThis.navigator, 'platform', { value, configurable: true });
+  beforeEach(() => platform('MacIntel'));
+  afterEach(() => {
+    if (desc) Object.defineProperty(globalThis.navigator, 'platform', desc);
+    else delete (globalThis.navigator as unknown as Record<string, unknown>).platform;
+  });
+
+  /** The field as the input method sees it: what an event says it did is in the value when the event arrives. */
+  function ime(h: ReturnType<typeof harness>, order: 'text first' | 'key first' = 'text first') {
+    const { textarea } = h;
+    const rewrite = order === 'text first' ? 'insertReplacementText' : 'insertText';
+    const input = (inputType: string, data: string | null, keep: number) => {
+      textarea.value = textarea.value.slice(0, keep) + (data ?? '');
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      textarea.dispatchEvent(new InputEvent('input', { data, inputType }));
+    };
+    const key = (k: string, keyCode: number, mods: KeyboardEventInit = {}) => {
+      const e = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...mods });
+      Object.defineProperty(e, 'keyCode', { value: keyCode });
+      textarea.dispatchEvent(e);
+      return e;
+    };
+    /** One key of the input method, and what it writes. */
+    const typed = (write: () => void) => {
+      if (order === 'key first') key('ㅎ', 71);
+      write();
+      if (order === 'text first') key('ㅎ', 229);
+      return self;
+    };
+    const self = {
+      /** A new letter after what is there. */
+      add: (d: string) => typed(() => input('insertText', d, textarea.value.length)),
+      /** The last letter becomes `d`. */
+      turn: (d: string) => typed(() => input(rewrite, d, textarea.value.length - 1)),
+      /** The last letter loses its final consonant to the next syllable: two inputs, one key. */
+      move: (left: string, next: string) =>
+        typed(() => {
+          input(rewrite, left, textarea.value.length - 1);
+          input('insertText', next, textarea.value.length);
+        }),
+      /** The input method lets go of the syllable: it writes it once more, then the key goes on. */
+      settle: () => (input(rewrite, textarea.value.slice(-1), textarea.value.length - 1), self),
+      /** Backspace the input method hands on: the field deletes a letter, unless the terminal took the key. */
+      back() {
+        if (key('Backspace', 8).defaultPrevented) return self;
+        input('deleteContentBackward', null, Math.max(0, textarea.value.length - 1));
+        return self;
+      },
+      input,
+      key,
+    };
+    return self;
+  }
+
+  it('the first syllable is sent once and whole, when a key ends it', () => {
+    const h = mount();
+    const k = ime(h).add('ㅎ').turn('하').turn('한');
+    expect(h.log).toEqual([]);
+    expect(h.preedits).toEqual(['ㅎ', '하', '한']);
+    expect(h.textarea.value).toBe('한'); // emptied, the input method would start over with a composition
+    k.settle().key('Enter', 13);
+    expect(h.log).toEqual(['text:한', 'key:keydown:Enter']);
+    expect(h.preedits.at(-1)).toBeNull();
+    expect(h.textarea.value).toBe('');
+  });
+
+  it('a syllable goes out when the next one starts; a final consonant that moves on is not sent twice', () => {
+    const h = mount();
+    // 안녕하세요
+    const k = ime(h).add('ㅇ').turn('아').turn('안').add('ㄴ').turn('녀').turn('녕').add('ㅎ').turn('하').turn('핫').move('하', '세');
+    expect(h.log).toEqual(['text:안', 'text:녕', 'text:하']);
+    k.turn('셍').move('세', '요').settle().key(' ', 32);
+    expect(h.log.slice(3)).toEqual(['text:세', 'text:요', 'key:keydown: ']);
+  });
+
+  it('the same syllable twice is two syllables, the same letter on two lines two letters', () => {
+    const h = mount();
+    const k = ime(h).add('ㅎ').turn('하').turn('핳').move('하', '하').settle();
+    k.key('Enter', 13);
+    expect(h.log).toEqual(['text:하', 'text:하', 'key:keydown:Enter']);
+    k.add('ㅋ').key('Enter', 13);
+    k.add('ㅋ').key('Enter', 13);
+    expect(h.log.slice(3)).toEqual(['text:ㅋ', 'key:keydown:Enter', 'text:ㅋ', 'key:keydown:Enter']);
+  });
+
+  it('Shift inside a syllable does not end it (있)', () => {
+    const h = mount();
+    const k = ime(h).add('ㅇ').turn('이');
+    k.key('Shift', 16);
+    k.turn('있').settle().key('Enter', 13);
+    expect(h.log).toEqual(['key:keydown:Shift', 'text:있', 'key:keydown:Enter']);
+  });
+
+  it('Backspace inside a syllable takes one letter; on its last letter it takes the syllable, not the program\'s text', () => {
+    const h = mount();
+    const k = ime(h).add('ㄴ').turn('나').add('ㄱ').turn('가').turn('각').turn('가').turn('ㄱ');
+    expect(h.log).toEqual(['text:나']);
+    k.back();
+    expect(h.log).toEqual(['text:나']);
+    expect(h.preedits.at(-1)).toBeNull();
+    expect(h.textarea.value).toBe('');
+    k.back();
+    expect(h.log).toEqual(['text:나', 'key:keydown:Backspace']);
+  });
+
+  it('Option+Backspace deletes a word of the program: the syllable belongs to it', () => {
+    const h = mount();
+    ime(h).add('ㅎ').turn('하').key('Backspace', 8, { altKey: true });
+    expect(h.log).toEqual(['text:하', 'key:keydown:Backspace']);
+  });
+
+  it.each([
+    ['c', 67, { ctrlKey: true }],
+    ['ㅊ', 229, { ctrlKey: true }],
+    ['v', 229, { metaKey: true }],
+    ['Dead', 69, { altKey: true }],
+    ['Escape', 27, {}],
+    ['Escape', 229, {}],
+  ])('%s (%i) reaches the program after the syllable, also when WebKit marks the key as the input method\'s', (name, code, mods) => {
+    const h = mount();
+    ime(h).add('ㅎ').turn('하').key(name, code, mods);
+    expect(h.log).toEqual(['text:하', `key:keydown:${name}`]);
+  });
+
+  it.each(['insertText', 'insertReplacementText'])('the input method letting go only after the key does not send the syllable again (%s)', (inputType) => {
+    const h = mount();
+    const k = ime(h).add('ㅎ').turn('하');
+    k.key('Enter', 13);
+    k.input(inputType, '하', 0);
+    expect(h.log).toEqual(['text:하', 'key:keydown:Enter']);
+    expect(h.textarea.value).toBe('');
+    k.add('ㅎ').turn('하').settle().key('Enter', 13);
+    expect(h.log.slice(2)).toEqual(['text:하', 'key:keydown:Enter']);
+  });
+
+  it('WebKit\'s other event order: a key before its text, and a rewrite as insertText over the letter', () => {
+    const h = mount();
+    const k = ime(h, 'key first').add('ㅎ').turn('하').turn('핫').move('하', '세');
+    expect(h.log).toEqual(['text:하']);
+    // Backspace inside a syllable comes with its own key code, then the rewrite.
+    k.turn('셍').key('Backspace', 8);
+    k.input('insertText', '세', 1);
+    expect(h.preedits.at(-1)).toBe('세');
+    k.key('Enter', 13);
+    k.input('insertText', '세', 0);
+    expect(h.log).toEqual(['text:하', 'text:세', 'key:keydown:Enter']);
+  });
+
+  it('a syllable of old Korean is several characters', () => {
+    const h = mount();
+    const { input, key } = ime(h);
+    input('insertText', '\u1112', 0);
+    input('insertReplacementText', '\u1112\u119e', 0);
+    input('insertReplacementText', '\u1112\u119e\u11ab', 0);
+    key('Enter', 13);
+    expect(h.log).toEqual(['text:\u1112\u119e\u11ab', 'key:keydown:Enter']);
+  });
+
+  it('text of another kind follows the syllable; a hanja takes its place', () => {
+    const h = mount();
+    ime(h).add('ㅎ').turn('하').input('insertText', '.', 1);
+    expect(h.log).toEqual(['text:하.']);
+    expect(h.textarea.value).toBe('');
+    ime(h).add('ㅎ').turn('하').turn('한').input('insertReplacementText', '漢', 0);
+    expect(h.log.slice(1)).toEqual(['text:漢']);
+    expect(h.preedits.at(-1)).toBeNull();
+  });
+
+  it('the list of hanja: neither the key that opens it nor the Escape that closes it is the program\'s', () => {
+    const h = mount();
+    const k = ime(h).add('ㅎ').turn('하');
+    k.key('Enter', 229, { altKey: true });
+    k.key('ArrowDown', 229);
+    k.key('Escape', 229);
+    expect(h.log).toEqual([]);
+    expect(h.textarea.value).toBe('하');
+    k.key('Escape', 229);
+    expect(h.log).toEqual(['text:하', 'key:keydown:Escape']);
+  });
+
+  it('hanja in place of more than the syllable being written: nothing of it is lost', () => {
+    const h = mount();
+    ime(h).add('ㄷ').turn('대').add('ㅎ').turn('하').turn('한').input('insertReplacementText', '大韓', 0);
+    expect(h.log).toEqual(['text:대', 'text:大韓']);
+  });
+
+  it('dictation (many letters at once) is sent at once; a word of one syllable may follow itself', async () => {
+    const h = mount();
+    const k = ime(h);
+    k.input('insertText', '안녕하세요', 0);
+    expect(h.log).toEqual(['text:안녕하세요']);
+    expect(h.textarea.value).toBe('');
+    k.input('insertText', '네', 0);
+    k.key('Enter', 13);
+    await h.play([{ t: 'wait', ms: 320 }]);
+    k.input('insertText', '네', 0);
+    k.key('Enter', 13);
+    expect(h.log.slice(1)).toEqual(['text:네', 'key:keydown:Enter', 'text:네', 'key:keydown:Enter']);
+  });
+
+  it('a compositionstart of the focus alone is no composition', async () => {
+    const h = mount();
+    await h.play([{ t: 'start' }]);
+    ime(h).add('ㅎ').turn('하').turn('한').settle().key('Enter', 13);
+    expect(h.log).toEqual(['text:한', 'key:keydown:Enter']);
+  });
+
+  it('a sink that settles the input when text arrives keeps the order', () => {
+    const textarea = document.body.appendChild(document.createElement('textarea'));
+    const log: string[] = [];
+    const handle = attachInput(textarea, { key: () => true, text: (d) => (log.push(d), handle.settle()), paste: () => {} });
+    const write = (value: string) => {
+      textarea.value = value;
+      textarea.dispatchEvent(new InputEvent('input', { data: value.slice(-1), inputType: 'insertText' }));
+    };
+    write('하');
+    write('하ㄴ');
+    handle.settle();
+    expect(log).toEqual(['하', 'ㄴ']);
+    handle.dispose();
+    textarea.remove();
+  });
+
+  it('a syllable is sent before focus leaves, before a paste, and when the host settles the input', () => {
+    const h = mount();
+    ime(h).add('ㅎ').turn('하');
+    h.textarea.dispatchEvent(new Event('blur'));
+    expect(h.log).toEqual(['text:하', 'focus:false']);
+    ime(h).add('ㄱ').turn('가');
+    const paste = new Event('paste', { cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', { value: { getData: () => 'x' } });
+    h.textarea.dispatchEvent(paste);
+    expect(h.log.slice(2)).toEqual(['text:가', 'paste:x']);
+    ime(h).add('ㄴ').turn('나');
+    h.handle.settle();
+    h.handle.settle();
+    expect(h.log.slice(4)).toEqual(['text:나']);
+    expect(h.textarea.value).toBe('');
+  });
+
+  it('a composition after a letter: the letter is sent, unless the composition takes it in', async () => {
+    const h = mount();
+    ime(h).add('ㅎ');
+    await h.play([{ t: 'start' }, { t: 'update', d: 'ㄱ' }, { t: 'end', d: 'ㄱ' }, { t: 'wait', ms: 1 }]);
+    expect(h.log).toEqual(['text:ㅎ', 'text:ㄱ']);
+    expect(h.textarea.value).toBe('');
+    ime(h).add('ㅎ');
+    h.textarea.setSelectionRange(0, 1);
+    await h.play([{ t: 'start' }, { t: 'update', d: '하' }]);
+    h.textarea.value = '하';
+    await h.play([{ t: 'end', d: '하' }]);
+    expect(h.log.slice(2)).toEqual(['text:하']);
+    // The next letter comes before the field is emptied: it stays, and only it is new.
+    ime(h).add('ㄱ');
+    await h.play([{ t: 'wait', ms: 1 }]);
+    expect(h.textarea.value).toBe('하ㄱ');
+    ime(h).turn('그').key('Enter', 13);
+    expect(h.log.slice(3)).toEqual(['text:그', 'key:keydown:Enter']);
+  });
+
+  it('elsewhere a syllable comes finished and is sent at once', () => {
+    platform('Linux x86_64');
+    const h = mount();
+    ime(h).input('insertText', '한', 0);
+    expect(h.log).toEqual(['text:한']);
+    expect(h.textarea.value).toBe('');
+  });
+});
+
 describe('echoCells — how far a commit\'s echo moves the cursor', () => {
   it('Hangul syllables, compatibility jamo, kana and ideographs are two cells; ASCII one', () => {
     expect(echoCells('한')).toBe(2);
@@ -304,6 +580,28 @@ describe('open() — wasm terminal receives IME commits', () => {
     expect(new TextDecoder().decode(new Uint8Array(out))).toBe('한');
     handle.dispose();
     parent.remove();
+  });
+  it('a press of the mouse comes after the Korean syllable being written (macOS)', async () => {
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    const desc = Object.getOwnPropertyDescriptor(globalThis.navigator, 'platform');
+    Object.defineProperty(globalThis.navigator, 'platform', { value: 'MacIntel', configurable: true });
+    try {
+      const handle = await open(parent, { renderer: 'dom', fit: false, autoFocus: false });
+      const out: number[] = [];
+      handle.terminal.onData((b) => out.push(...b));
+      const textarea = parent.querySelector('textarea')!;
+      textarea.value = '한';
+      textarea.dispatchEvent(new InputEvent('input', { data: '한', inputType: 'insertReplacementText' }));
+      expect(out).toEqual([]);
+      textarea.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      expect(new TextDecoder().decode(new Uint8Array(out))).toBe('한');
+      handle.dispose();
+    } finally {
+      if (desc) Object.defineProperty(globalThis.navigator, 'platform', desc);
+      else delete (globalThis.navigator as unknown as Record<string, unknown>).platform;
+      parent.remove();
+    }
   });
   it('an IME commit moves the textarea to where the echo will put the cursor, before the echo', async () => {
     const parent = document.createElement('div');
