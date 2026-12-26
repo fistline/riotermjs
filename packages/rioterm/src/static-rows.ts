@@ -126,6 +126,45 @@ const HAIR = 1e-4;
 
 const px = (v: number) => `${+v.toFixed(4)}px`;
 
+/** A drawing of more rows than this is laid out by pieces of `PIECE` rows, each when it comes near the visible part. */
+const LONG = 100;
+const PIECE = 25;
+/** What a letter may draw above and below its row (Ỗ, ฎุ), in rows. */
+const INK = 0.5;
+
+/**
+ * The rows of a long drawing. The browser skips layout and painting of a piece
+ * that is out of sight; it keeps its size, and its text can be selected and
+ * copied. Such a piece cuts off what is drawn outside it, so it is as wide as
+ * the widest row and reaches `INK` into its neighbours — without taking the
+ * mouse there. The first and the last piece have nothing to reach into and are
+ * plain.
+ */
+function pieces(rows: HTMLElement[], { cellHeight, dpr }: CellMetrics, width: number): HTMLElement[] {
+  // Whole device pixels, as a row is.
+  const ink = Math.ceil(INK * cellHeight * dpr) / dpr;
+  const out: HTMLElement[] = [];
+  let reach = 0;
+  for (let at = 0; at < rows.length; at += PIECE) {
+    const part = rows.slice(at, at + PIECE);
+    const el = document.createElement('div');
+    const own = at > 0 && at + PIECE < rows.length ? ink : 0;
+    if (own + reach) el.style.marginTop = px(-own - reach);
+    if (own) {
+      Object.assign(el.style, {
+        // No `auto` here: a remembered size is cut to 1/64 px, and that adds up piece by piece.
+        contentVisibility: 'auto', containIntrinsicSize: `${px(width)} ${px(part.length * cellHeight)}`,
+        minWidth: px(width), padding: `${px(own)} 0px`, pointerEvents: 'none',
+      } satisfies Partial<CSSStyleDeclaration>);
+      for (const row of part) row.style.pointerEvents = 'auto';
+    }
+    el.append(...part);
+    out.push(el);
+    reach = own;
+  }
+  return out;
+}
+
 /** An element that takes exactly `cells` cells, whatever is in it. */
 function box(cells: number, cell: CellMetrics, text = ''): HTMLElement {
   const el = document.createElement('span');
@@ -350,6 +389,8 @@ function render(parent: HTMLElement, frame: WireFrame, theme: Theme, colors: Col
   element.style.setProperty('text-spacing-trim', 'space-all');
 
   const sheet: Sheet = { grid, shapes: new Map(), models: new Map() };
+  let widest = 0;
+  const rows: HTMLElement[] = [];
 
   for (const line of lines) {
     const row = document.createElement('div');
@@ -406,8 +447,12 @@ function render(parent: HTMLElement, frame: WireFrame, theme: Theme, colors: Col
       col += width;
       row.appendChild(span);
     });
-    element.appendChild(row);
+    widest = Math.max(widest, col);
+    rows.push(row);
   }
+  // One cell more: a symbol may use the blank after it.
+  const width = Math.max(widest, Math.min(widest + 1, frame.cols)) * cell.cellWidth;
+  element.append(...(rows.length > LONG ? pieces(rows, cell, width) : rows));
   parent.appendChild(element);
 
   const cols = frame.cols;

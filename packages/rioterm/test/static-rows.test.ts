@@ -222,6 +222,35 @@ describe('renderStaticRows on the grid of the canvas', () => {
     expect(height()).toBe('18px');
   });
 
+  it('lets the browser skip the inner pieces of a long drawing, and those keep their size', () => {
+    const long = (n: number, cols = 20) => renderStaticRows(host(), wireFrame('rows', {
+      cols, lines: Array.from({ length: n }, (_, y) => ({ y, runs: [{ x: 0, text: y === 60 ? 'a'.repeat(12) : 'ab' }] })),
+    }), { fontSize: 14, lineHeight: 1.2, fontFamily: 'Mono' });
+    const rowsOf = (el: Element) => [...el.querySelectorAll('[data-row-id]')].map((r) => (r as HTMLElement).dataset.rowId);
+
+    const short = long(100).element;
+    expect([...short.children].every((row) => 'rowId' in (row as HTMLElement).dataset)).toBe(true);
+
+    const view = long(110);
+    const pieces = [...view.element.children] as HTMLElement[];
+    expect(pieces.map((p) => [p.children.length, p.style.contentVisibility || 'plain'])).toEqual([
+      [25, 'plain'], [25, 'auto'], [25, 'auto'], [25, 'auto'], [10, 'plain'],
+    ]);
+    expect(rowsOf(view.element)).toEqual(Array.from({ length: 110 }, (_, i) => String(i)));
+    expect(view.text().split('\n')).toHaveLength(110);
+    // Room for what letters draw outside their row, taken back by the margins.
+    const room = (p: HTMLElement) => parseFloat(p.style.paddingTop) || 0;
+    expect(room(pieces[1])).toBeGreaterThan(4);
+    pieces.forEach((p, i) => expect((parseFloat(p.style.marginTop) || 0) + room(p) + (i ? room(pieces[i - 1]) : 0)).toBe(0));
+    // As wide as the widest row of all, and a cell for a symbol that uses the blank after it.
+    const cell = parseFloat(pieces[1].style.minWidth) / 13;
+    expect(cell).toBeGreaterThan(5);
+    expect(pieces[1].style.containIntrinsicSize).toBe(`${pieces[1].style.minWidth} ${25 * parseFloat((pieces[1].children[0] as HTMLElement).style.height)}px`);
+    expect(parseFloat((long(110, 12).element.children[1] as HTMLElement).style.minWidth)).toBeCloseTo(12 * cell, 3);
+    // The mouse finds the rows, not the room of the next piece over them.
+    expect([pieces[1].style.pointerEvents, (pieces[1].children[0] as HTMLElement).style.pointerEvents]).toEqual(['none', 'auto']);
+  });
+
   it('leaves nothing but the rows in the parent', () => {
     draw([{ x: 0, text: 'ab' }]);
     expect(parent.children).toHaveLength(1);
