@@ -92,8 +92,9 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   /**
    * macOS: Option+key is Meta (the key's own character with alt, which the VT
    * sends as ESC-prefixed) instead of the character the layout composes
-   * (Option+f = ƒ, sent as text). Default false, as in xterm.js. Elsewhere
-   * Alt is always Meta.
+   * (Option+f = ƒ, sent as text). ASCII symbols the layout has on Option
+   * only (`[`, `@`, `|` …) are typed either way. Default false, as in
+   * xterm.js. Elsewhere Alt is always Meta.
    */
   macOptionIsMeta?: boolean;
   /**
@@ -220,12 +221,13 @@ const US_KEY_CODES: Record<number, string> = {
   189: 'Minus', 187: 'Equal', 219: 'BracketLeft', 221: 'BracketRight', 220: 'Backslash', 186: 'Semicolon', 222: 'Quote',
   192: 'Backquote', 188: 'Comma', 190: 'Period', 191: 'Slash', 32: 'Space',
 };
+const US_SHIFTED_DIGITS = ')!@#$%^&*(';
 const ASCII_SYMBOL = /^[!-/:-@[-`{-~]$/;
 
 /**
  * The key's own character, for Option as Meta: the event only has the one Option made of it. A letter is the layout's
  * (`keyCode`), or that of the key's place where the layout has no Latin ones. What Shift makes of a symbol is known
- * only when the event says it (a Korean layout: Option leaves `>` alone) or the key is where a US layout has it.
+ * only when the key is where a US layout has it, or the event says it (Option left the character alone).
  */
 function metaKey(e: KeyboardEvent): string | undefined {
   const code = e.code ?? '';
@@ -238,8 +240,22 @@ function metaKey(e: KeyboardEvent): string | undefined {
   const digit = /^Digit([0-9])$/.exec(code);
   if (digit) return digit[1];
   if (!e.shiftKey) return US_KEYS[symbol ?? code]?.[0];
-  if (ASCII_SYMBOL.test(e.key)) return e.key;
-  return US_KEYS[code]?.[symbol === code ? 1 : 0];
+  if (symbol === code) return US_KEYS[code]?.[1];
+  return ASCII_SYMBOL.test(e.key) ? e.key : US_KEYS[code]?.[0];
+}
+
+/**
+ * Option made a symbol a terminal needs (`[` on a French keyboard, `@` on a German one, the backquote of a Korean one):
+ * the keyboard has it nowhere else, so it is typed, also with Option as Meta. A layout that has no Option character for
+ * a key repeats the key's own (Korean: 31 symbols), which is a chord.
+ */
+function optionSymbol(e: KeyboardEvent): boolean {
+  if (!ASCII_SYMBOL.test(e.key)) return false;
+  // Korean has no other backquote; a US layout has one on Shift+Option too, where M-~ is.
+  if (e.code === 'Backquote' && e.key === '`') return !e.shiftKey;
+  const digit = /^Digit(\d)$/.exec(e.code)?.[1];
+  const own = digit ? (e.shiftKey ? US_SHIFTED_DIGITS[+digit] : digit) : US_KEYS[e.code]?.[e.shiftKey ? 1 : 0];
+  return e.key !== own;
 }
 
 function fastHeld(e: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>, which: FastScrollModifier): boolean {
@@ -350,7 +366,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
           if (e.metaKey) return false;
           if (e.ctrlKey && e.shiftKey && chordLetter(e) === 'v') return false;
           const macOption = e.altKey && !e.ctrlKey && isMac();
-          if (macOption && options.macOptionIsMeta) {
+          if (macOption && options.macOptionIsMeta && !optionSymbol(e)) {
             // Option as Meta: the key's own character, with alt (the VT sends ESC + it).
             const k = metaKey(e) ?? e.key;
             send({ type: 'key', key: k, code: e.code, mods: modsOf(e), action: e.repeat ? 'repeat' : 'press' });

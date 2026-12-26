@@ -273,6 +273,27 @@ describe('macOS Option key', () => {
     expect(meta('…', 'Comma', 190, true)).toBe(',');
   });
 
+  it('Option as Meta still types the symbols a layout has nowhere else', () => {
+    platform('MacIntel');
+    const { h, sent, key } = mount({ macOptionIsMeta: true });
+    h.apply(snapshot(['', '', '', '']));
+    const press = (k: string, code: string, shiftKey = false, keyCode = 0) => {
+      key(k, { code, keyCode, altKey: true, shiftKey });
+      return sent.at(-1);
+    };
+    // German @ [ |, French { , British #, the Korean backquote.
+    for (const [k, code] of [['@', 'KeyL'], ['[', 'Digit5'], ['|', 'Digit7'], ['{', 'Digit5'], ['#', 'Digit3'], ['`', 'Backquote']]) {
+      expect(press(k, code)).toEqual({ type: 'text', data: k });
+    }
+    expect(press(')', 'Minus', true)).toEqual({ type: 'text', data: ')' });
+    // A key's own symbol is the chord: Korean M-. M-> M-!, and M-~ of a US layout, whose Option+Shift has a backquote.
+    for (const [k, code, shift, sends, keyCode] of [
+      ['.', 'Period', false, '.', 190], ['>', 'Period', true, '>', 190], ['!', 'Digit1', true, '1', 49], ['`', 'Backquote', true, '~', 192],
+    ] as const) {
+      expect(press(k, code, shift, keyCode)).toMatchObject({ type: 'key', key: sends, mods: { alt: true, shift } });
+    }
+  });
+
   it('elsewhere Alt is always Meta (the option does not apply)', () => {
     platform('Linux x86_64');
     const { h, sent, key } = mount({ macOptionIsMeta: false });
