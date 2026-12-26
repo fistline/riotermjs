@@ -211,6 +211,13 @@ function modifierHeld(m: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'sh
   }
 }
 
+const PRINTING_CODE = /^(?:Key[A-Z]|Digit\d|Intl\w+|Minus|Equal|Bracket\w+|Backslash|Semicolon|Quote|Backquote|Comma|Period|Slash|Space)$/;
+const KEY_NAME = /^(?:F\d+|[A-Z][a-z]\w*)$/;
+
+/** One character, or the several some layouts have on one key (Arabic `لا`). A longer `key` is the name of a key otherwise. */
+const typesText = (e: KeyboardEvent) =>
+  [...e.key].length === 1 || (PRINTING_CODE.test(e.code ?? '') && e.key !== '' && !KEY_NAME.test(e.key));
+
 /** Keys that are no letter at their US places: what they type, and with Shift. */
 const US_KEYS: Record<string, string> = {
   Minus: '-_', Equal: '=+', BracketLeft: '[{', BracketRight: ']}', Backslash: '\\|', Semicolon: ';:', Quote: '\'"',
@@ -370,7 +377,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
             // Option as Meta: the key's own character, with alt (the VT sends ESC + it).
             const k = metaKey(e) ?? e.key;
             send({ type: 'key', key: k, code: e.code, mods: modsOf(e), action: e.repeat ? 'repeat' : 'press' });
-          } else if ([...e.key].length === 1 && !e.ctrlKey && (!e.altKey || macOption)) {
+          } else if (typesText(e) && !e.ctrlKey && (!e.altKey || macOption)) {
             // macOS Option composes a character (Option+f = ƒ): that character is the input.
             send({ type: 'text', data: e.key });
           } else {

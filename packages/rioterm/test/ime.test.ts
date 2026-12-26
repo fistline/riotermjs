@@ -258,6 +258,21 @@ describe('attachInput — composition', () => {
     expect(h.log).toEqual(['text:a', 'text:b']);
   });
 
+  it('a line break no key brought (dictation) is pasted, not entered; one of a key is the key’s', async () => {
+    const h = mount();
+    await h.play([
+      { t: 'input', d: 'first', inputType: 'insertText' },
+      { t: 'input', d: '', inputType: 'insertLineBreak' },
+      { t: 'input', d: 'second\nthird', inputType: 'insertText' },
+    ]);
+    expect(h.log).toEqual(['text:first', 'paste:\n', 'paste:second\nthird']);
+    h.log.length = 0;
+    // An Enter the input method keeps, and one the host keeps from the program.
+    await h.play([{ t: 'keydown', key: 'Enter', keyCode: 229 }, { t: 'wait', ms: 5 }, { t: 'input', d: '', inputType: 'insertLineBreak' }, { t: 'keyup', key: 'Enter', keyCode: 229 }]);
+    await h.play([{ t: 'keydown', key: 'Enter', keyCode: 13 }, { t: 'input', d: '', inputType: 'insertLineBreak' }, { t: 'keyup', key: 'Enter', keyCode: 13 }]);
+    expect(h.log.filter((l) => l.startsWith('paste'))).toEqual([]);
+  });
+
   it('routes paste and focus', async () => {
     const h = mount();
     const paste = new Event('paste', { cancelable: true }) as ClipboardEvent;

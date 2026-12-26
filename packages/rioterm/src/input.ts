@@ -35,6 +35,8 @@
 //    for hanja (Option+Return) then ends the composition first, and the
 //    method reads the syllable back from the field: gone, it gives the key
 //    up. So there too the last syllable stays until something ends it.
+//  - A line break no key brought (dictation) is pasted: as a key it would
+//    run what was said so far.
 
 import { isWideCodepoint } from './glyph-fit.js';
 
@@ -137,14 +139,22 @@ export function attachInput(
   let leaving = false;
   let clearCommitted: ReturnType<typeof setTimeout> | undefined;
 
+  /** A key event in this task: what the field gets now is that key's. */
+  let inKey = false;
+
   const showPreedit = (text: string | null) => options.preedit?.(text);
+  /** Committed text to the sink. A line break in it that no key brought is no Enter. */
+  const deliver = (text: string) => {
+    if (/[\r\n]/.test(text) && !inKey && !imeKeyDown) sink.paste(text);
+    else sink.text(text);
+  };
 
   const commit = (text: string) => {
     if (!text) return;
     justCommitted = text;
     clearTimeout(clearCommitted);
     clearCommitted = setTimeout(() => (justCommitted = null), 0);
-    sink.text(text);
+    deliver(text);
   };
 
   const dropHeld = () => {
@@ -216,7 +226,7 @@ export function attachInput(
     syllable = '';
     if (before) {
       sent += before;
-      sink.text(before);
+      deliver(before);
     }
     syllable = last;
     showPreedit(syllable || null);
@@ -234,6 +244,8 @@ export function attachInput(
   };
 
   on('keydown', (e) => {
+    inKey = true;
+    setTimeout(() => (inKey = false), 0);
     flushHeld();
     leaving = false;
     // With a syllable open WebKit may mark a chord or Escape as the input method's (229): neither writes a letter.
@@ -317,6 +329,9 @@ export function attachInput(
       default:
         if (syllable && writeInPlace(ie)) return;
         clearTextarea();
+        if ((ie.inputType === 'insertLineBreak' || ie.inputType === 'insertParagraph') && !composing) {
+          if (!inKey && !imeKeyDown) sink.paste('\n');
+        }
         return;
     }
     const data = ie.data ?? '';

@@ -223,6 +223,19 @@ describe('cursor options', () => {
 
 // ------------------------------------------------------------ keyboard
 
+it('a key that types several characters types them; the name of a key is no text', () => {
+  const { h, sent, key } = mount();
+  h.apply(snapshot(['', '', '', '']));
+  key('لا', { code: 'KeyB' });
+  expect(sent.at(-1)).toEqual({ type: 'text', data: 'لا' });
+  // A layout may put an arrow on a letter (Linux); F13 has no character.
+  for (const [k, code] of [['ArrowLeft', 'KeyH'], ['Enter', 'Enter'], ['F13', 'F13'], ['Unidentified', 'KeyB'], ['Process', 'KeyB']]) {
+    sent.length = 0;
+    key(k, { code });
+    expect(sent.filter((e) => e.type === 'text'), k).toEqual([]);
+  }
+});
+
 describe('macOS Option key', () => {
   it('composes a character by default (Option+f = ƒ as text); with macOptionIsMeta it is alt + the key', () => {
     platform('MacIntel');
