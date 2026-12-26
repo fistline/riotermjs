@@ -160,10 +160,10 @@ describe('epochs and row marks', () => {
 
   it('a place among rows that are gone by now is the oldest row left, whatever was on the screen before', () => {
     const s = new RemoteScreen(COLS, ROWS, { overscan: 0 });
-    s.place({ epoch: 1, topRowId: 90, sel: null });
+    s.place({ type: 'place', epoch: 1, topRowId: 90, sel: null });
     s.apply(snapshot(200, ['a', 'b', 'c', 'd'], { epoch: 1, scrollbackLen: 100 }));
     expect([s.rowIdAt(0), s.following]).toEqual([100, false]);
-    s.place({ epoch: 2, topRowId: 290, sel: null });
+    s.place({ type: 'place', epoch: 2, topRowId: 290, sel: null });
     s.apply(snapshot(400, ['a', 'b', 'c', 'd'], { epoch: 2, seq: 2, scrollbackLen: 100 }));
     expect([s.rowIdAt(0), s.following]).toEqual([300, false]);
   });
