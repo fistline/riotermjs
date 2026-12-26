@@ -30,7 +30,7 @@ import {
   type WireData,
   type WireInput,
 } from './remote.js';
-import { defaultTheme, themeExtra, type Theme } from './theme.js';
+import { defaultTheme, themeExtra, withProgramColors, type ProgramColors, type Theme } from './theme.js';
 
 export type LinkModifier = 'none' | 'ctrl' | 'meta' | 'alt' | 'shift' | 'mod';
 /** Modifier that turns the wheel into fast scrolling. */
@@ -149,8 +149,10 @@ export interface RemoteHandle {
   settleInput(): void;
   /** An input method is composing (owner); hosts hold their own shortcuts meanwhile. False for observers. */
   readonly composing: boolean;
-  /** Host theme (resolved colours). */
+  /** Host theme (resolved colours). The program's own colours stay over it. */
   setTheme(theme: Theme): void;
+  /** The VT's `colors` message: the colours the program set, all of them. A host that paints around the view uses its `bg` too. */
+  setColors(colors: ProgramColors): void;
   /** `findLink` would answer something else now: look again under the pointer. */
   refreshLinks(): void;
   /** Host font; the owner re-fits its grid. */
@@ -294,7 +296,10 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     const sub = screen.onResync(options.onResync);
     disposers.push(() => sub.dispose());
   }
-  let theme: Theme = options.theme ?? defaultTheme;
+  let hostTheme: Theme = options.theme ?? defaultTheme;
+  let programColors: ProgramColors = { type: 'colors', fg: null, bg: null, cursor: null, palette: {} };
+  /** What is drawn: the host's theme under the program's colours. */
+  let theme = hostTheme;
 
   const container = document.createElement('div');
   Object.assign(container.style, { position: 'relative', overflow: 'hidden' });
@@ -800,6 +805,13 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     disposers.push(() => document.removeEventListener('visibilitychange', apply));
   }
 
+  const applyTheme = () => {
+    theme = withProgramColors(hostTheme, programColors);
+    renderer.setTheme(theme);
+    preedit?.setStyle({ color: theme.foreground, background: theme.background });
+    if (thumb) thumb.style.background = themeExtra(theme).scrollbarThumb;
+  };
+
   if (owner && options.autoFocus !== false) textarea!.focus();
 
   return {
@@ -813,10 +825,14 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       return input?.composing ?? false;
     },
     setTheme(next) {
-      theme = next;
-      renderer.setTheme(next);
-      preedit?.setStyle({ color: next.foreground, background: next.background });
-      if (thumb) thumb.style.background = themeExtra(next).scrollbarThumb;
+      hostTheme = next;
+      applyTheme();
+    },
+    setColors(next) {
+      // It comes with every snapshot; drawing everything again is for a change.
+      if (JSON.stringify(next) === JSON.stringify(programColors)) return;
+      programColors = next;
+      applyTheme();
     },
     setFont(font) {
       renderer.setFont(font);

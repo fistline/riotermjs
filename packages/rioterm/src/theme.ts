@@ -26,6 +26,8 @@ export interface Theme {
   brightMagenta: string;
   brightCyan: string;
   brightWhite: string;
+  /** Numbered colours (0 to 255, `#rrggbb`) in place of the ones above and of the standard palette. */
+  palette?: Record<number, string>;
   /** Glyph colour under a block cursor (default: background). */
   cursorAccent?: string;
   /** Search hits (renderer-side highlight of ranges found by the VT). */
@@ -50,6 +52,36 @@ export function themeExtra(theme: Theme): Required<Pick<Theme, 'cursorAccent' | 
     searchActiveBackground: theme.searchActiveBackground ?? theme.yellow,
     searchActiveForeground: theme.searchActiveForeground ?? theme.black,
     scrollbarThumb: theme.scrollbarThumb ?? theme.brightBlack,
+  };
+}
+
+/**
+ * The colours a program set for itself (OSC 4, 10, 11, 12), as the VT sends them: always all of them. What is null or
+ * missing is the theme's.
+ */
+export interface ProgramColors {
+  type: 'colors';
+  /** `#rrggbb`, as every colour here. */
+  fg: string | null;
+  bg: string | null;
+  cursor: string | null;
+  /** The numbered ones that were changed. */
+  palette: Record<number, string>;
+}
+
+/** A theme with a program's colours over it. */
+export function withProgramColors(theme: Theme, colors: ProgramColors): Theme {
+  const own = (color: string | null | undefined) => (color && channels(color) ? color : undefined);
+  const background = own(colors.bg);
+  const cursor = own(colors.cursor);
+  return {
+    ...theme,
+    foreground: own(colors.fg) ?? theme.foreground,
+    background: background ?? theme.background,
+    cursor: cursor ?? theme.cursor,
+    // The theme's colour under its cursor says nothing about another cursor or background.
+    cursorAccent: background || cursor ? (background ?? theme.background) : theme.cursorAccent,
+    palette: { ...theme.palette, ...Object.fromEntries(Object.entries(colors.palette ?? {}).filter(([, c]) => own(c))) },
   };
 }
 
@@ -131,6 +163,9 @@ export function buildPalette(theme: Theme): string[] {
     const v = 8 + i * 10;
     palette.push(`#${hexChannel(v)}${hexChannel(v)}${hexChannel(v)}`);
   }
+  for (const [index, color] of Object.entries(theme.palette ?? {})) {
+    if (Number(index) < palette.length) palette[Number(index)] = color;
+  }
   return palette;
 }
 
@@ -205,7 +240,8 @@ export class ColorResolver {
     const key = (inverse ? 2 ** 52 : 0) + fgWord * 2 ** 26 + bgWord;
     let css = this.texts.get(key);
     if (css === undefined) {
-      const exact = word >>> 24 === COLOR_RGB || (word >>> 24 === COLOR_INDEXED && (word & 0xffffff) > 15);
+      const index = word >>> 24 === COLOR_INDEXED ? word & 0xffffff : undefined;
+      const exact = word >>> 24 === COLOR_RGB || (index !== undefined && (index > 15 || !!this.theme.palette?.[index]));
       const bg = this.resolve(inverse ? fgWord : bgWord, inverse);
       css = readableOn(this.resolve(word, !inverse), bg, exact ? Math.min(least, LEAST_FOR_EXACT) : least);
       if (this.texts.size > 4096) this.texts.clear();

@@ -366,6 +366,30 @@ describe('decorations and styles', () => {
     h.renderer.render();
     expect(bgFills(ctx, h.renderer.canvas, '#abcdef')).toHaveLength(ROWS);
   });
+
+  it('the colours a program set are drawn over the theme, also over a new one, until it takes them back', () => {
+    const { h, ctx } = mount();
+    const runs = [{ x: 0, text: 'ab', bg: 'ansi:1' }, { x: 2, text: 'cd', bg: 'ansi:200' }];
+    h.apply(snapshot(0, [], { lines: [{ y: 0, id: 0, runs }] }));
+    const drawn = () => {
+      h.renderer.render();
+      const calls = JSON.stringify(ctx.take());
+      return ['#111111', '#222222', '#333333', '#444444', '#555555', '#666666', '#ff00d7', defaultTheme.red].filter((c) => calls.includes(c));
+    };
+    h.renderer.setFocused(true);
+    expect(drawn()).toEqual(['#ff00d7', defaultTheme.red]);
+    const colors = { type: 'colors', fg: '#111111', bg: '#222222', cursor: '#333333', palette: { 1: '#444444', 200: '#555555' } } as const;
+    h.setColors(colors);
+    expect(drawn()).toEqual(['#111111', '#222222', '#333333', '#444444', '#555555']);
+    expect(h.renderer.theme.cursorAccent).toBe('#222222');
+    // The same again is no reason to draw everything.
+    h.setColors({ ...colors });
+    expect(drawn()).toEqual([]);
+    h.setTheme({ ...defaultTheme, red: '#666666', background: '#666666' });
+    expect(drawn()).toEqual(['#111111', '#222222', '#333333', '#444444', '#555555']);
+    h.setColors({ type: 'colors', fg: null, bg: null, cursor: null, palette: { 200: '#555555' } });
+    expect(drawn()).toEqual(['#555555', '#666666']);
+  });
 });
 
 // ------------------------------------------------------------ accessibility, visibility
