@@ -28,7 +28,7 @@ import { NO_MODES, cursorAt, wireFrame, type LooseFrame, type LooseLine } from '
 const COLS = 20;
 const ROWS = 4;
 const text = (s: string) => {
-  const widths = [...s].map((c) => (/[한글]/u.test(c) ? 2 : 1));
+  const widths = [...s].map((c) => (/[가-힣。]/u.test(c) ? 2 : 1));
   return widths.some((w) => w !== 1) ? { x: 0, text: s, widths } : { x: 0, text: s };
 };
 const lineAt = (id: number, y: number, s: string, wrapped = false): LooseLine => ({ y, id, wrapped, runs: s ? [text(s)] : [] });
@@ -119,6 +119,16 @@ describe('per-view selection', () => {
     mouse('mousedown', 1, 2, { detail: 3 });
     mouse('mouseup', 1, 2);
     expect(h.getSelection()).toBe('ls -la /tmp/fooooo/bar done');
+  });
+
+  it('double click takes both cells of full-width punctuation, from either', () => {
+    const { h, mouse } = mount();
+    h.apply(snapshot(0, ['안녕。다음', '', '', '']));
+    for (const col of [4, 5]) {
+      mouse('mousedown', 0, col, { detail: 2 });
+      mouse('mouseup', 0, col);
+      expect([h.getSelection(), h.screen.selectionRange()?.start.col, h.screen.selectionRange()?.end.col]).toEqual(['。', 4, 5]);
+    }
   });
 
   it('a word selection extends by whole words; shift-click extends', () => {
@@ -265,19 +275,43 @@ describe('a drag', () => {
   });
 
   it('ends where the button went up unseen, for the view and for the program', () => {
+    vi.useFakeTimers();
+    cleanups.push(() => vi.useRealTimers());
     const copied: string[] = [];
     const { h, mouse, sent } = mount({ onCopy: (t) => copied.push(t), copyOnSelect: true });
     h.apply(snapshot(0, ['hello world', '', '', '']));
     mouse('mousedown', 0, 0);
     mouse('mousemove', 0, 4);
+    // The mouse is up before its last moves are handled: the `mouseup` that follows has the place.
     mouse('mousemove', 0, 9, { buttons: 0 });
+    expect(copied).toEqual([]);
+    mouse('mouseup', 0, 10);
+    expect(h.getSelection()).toBe('hello world');
+    // None follows.
+    mouse('mousedown', 0, 0);
+    mouse('mousemove', 0, 4);
+    mouse('mousemove', 0, 9, { buttons: 0 });
+    vi.advanceTimersByTime(200);
     mouse('mousemove', 0, 10);
     expect(h.getSelection()).toBe('hello');
-    expect(copied).toEqual(['hello']);
+    // A window that comes to the front takes it.
+    mouse('mousedown', 0, 0);
+    mouse('mousemove', 0, 2);
+    window.dispatchEvent(new Event('blur'));
+    mouse('mousemove', 0, 10);
+    expect(copied).toEqual(['hello world', 'hello', 'hel']);
+    // Another session has other rows.
+    mouse('mousedown', 0, 0);
+    mouse('mousemove', 0, 2);
+    h.forget();
+    mouse('mousemove', 0, 10);
+    mouse('mouseup', 0, 10);
+    expect([h.screen.hasSelection(), copied.length]).toEqual([false, 3]);
 
-    h.apply(damage(0, ['hello world', '', '', ''], { modes: modes({ mouse: 'drag' }) }));
+    h.apply(snapshot(0, ['hello world', '', '', ''], { modes: modes({ mouse: 'drag' }) }));
     mouse('mousedown', 0, 0);
     mouse('mousemove', 1, 2, { buttons: 0 });
+    vi.advanceTimersByTime(200);
     mouse('mouseup', 1, 2);
     expect(sent.flatMap((e) => (e.type === 'mouse' ? [[e.action.kind, e.button, e.row]] : []))).toEqual([['press', 'left', 0], ['release', 'left', 1]]);
   });

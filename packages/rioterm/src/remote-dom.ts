@@ -204,6 +204,8 @@ const NO_COLORS: ProgramColors = { type: 'colors', fg: null, bg: null, cursor: n
 
 /** A drag held past the edge of the view scrolls: how often, and lines a second at the edge, per row past it, at most. */
 const EDGE_MS = 15;
+/** How long a `mouseup` may take after a move that says the button is up. */
+const RELEASE_MS = 100;
 const EDGE_LINES = 10;
 const EDGE_LINES_PER_ROW = 30;
 const EDGE_LINES_MAX = 400;
@@ -242,27 +244,35 @@ const US_KEY_CODES: Record<number, string> = {
   189: 'Minus', 187: 'Equal', 219: 'BracketLeft', 221: 'BracketRight', 220: 'Backslash', 186: 'Semicolon', 222: 'Quote',
   192: 'Backquote', 188: 'Comma', 190: 'Period', 191: 'Slash', 32: 'Space',
 };
+/**
+ * Symbols that have another place in the pair than a US key's (`<` without Shift, `;` with it), by the key and WebKit's
+ * `keyCode`, which is one for both: what the layouts of macOS have there, or most of them.
+ */
+const PAIRED_OTHERWISE: Record<string, string> = {
+  Backquote188: '<', IntlBackslash188: '<', Minus187: '+', BracketRight187: '+', Period186: ':', Quote219: '{',
+  Backslash221: '}', IntlBackslash220: '|',
+  ShiftComma186: ';', ShiftComma190: '.', ShiftBracketLeft191: '/', ShiftBackslash222: "'",
+};
 const US_SHIFTED_DIGITS = ')!@#$%^&*(';
 const ASCII_SYMBOL = /^[!-/:-@[-`{-~]$/;
 
 /**
- * The key's own character, for Option as Meta: the event only has the one Option made of it. A letter is the layout's
- * (`keyCode`), or that of the key's place where the layout has no Latin ones. What Shift makes of a symbol is known
- * only when the key is where a US layout has it, or the event says it (Option left the character alone).
+ * The key's own character, for Option as Meta: the event only has the one Option made of it. A letter or a symbol is
+ * the layout's (`keyCode`), or that of the key's place where the layout has none that `keyCode` can tell.
  */
 function metaKey(e: KeyboardEvent): string | undefined {
   const code = e.code ?? '';
   const symbol = US_KEY_CODES[e.keyCode];
   const letter =
     e.keyCode >= 65 && e.keyCode <= 90 ? String.fromCharCode(e.keyCode)
-    : symbol && !e.shiftKey ? undefined
+    : symbol ? undefined
     : /^Key([A-Z])$/.exec(code)?.[1];
   if (letter) return e.shiftKey ? letter : letter.toLowerCase();
   const digit = /^Digit([0-9])$/.exec(code);
   if (digit) return digit[1];
-  if (!e.shiftKey) return US_KEYS[symbol ?? code]?.[0];
-  if (symbol === code) return US_KEYS[code]?.[1];
-  return ASCII_SYMBOL.test(e.key) ? e.key : US_KEYS[code]?.[0];
+  // Of `=` Option makes `≠`, wherever it is.
+  const otherwise = e.key === '≠' ? undefined : PAIRED_OTHERWISE[`${e.shiftKey ? 'Shift' : ''}${code}${e.keyCode}`];
+  return otherwise ?? US_KEYS[symbol ?? code]?.[e.shiftKey ? 1 : 0];
 }
 
 /**
@@ -271,7 +281,7 @@ function metaKey(e: KeyboardEvent): string | undefined {
  * a key repeats the key's own (Korean: 31 symbols), which is a chord.
  */
 function optionSymbol(e: KeyboardEvent): boolean {
-  if (!ASCII_SYMBOL.test(e.key)) return false;
+  if (!ASCII_SYMBOL.test(e.key) || /^Numpad/.test(e.code)) return false;
   // Korean has no other backquote; a US layout has one on Shift+Option too, where M-~ is.
   if (e.code === 'Backquote' && e.key === '`') return !e.shiftKey;
   const digit = /^Digit(\d)$/.exec(e.code)?.[1];
@@ -472,6 +482,8 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   let moved = false;
   let pending: { rowId: number; col: number; sideRight: boolean; kind: 'simple' | 'block' } | null = null;
   let lastCell = '';
+  /** The press came with its button: a source that never fills `buttons` in says nothing with a move without one. */
+  let tellsButtons = false;
   let lastPointer: { x: number; y: number } | null = null;
   type ModState = Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>;
   const NO_MODS: ModState = { ctrlKey: false, metaKey: false, altKey: false, shiftKey: false };
@@ -526,14 +538,33 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     extendDrag(edge.at);
   };
 
-  /** The button went up, or it did where no event told (outside the window). */
+  /** The far end goes to where the pointer is, if that is another cell than before. */
+  const dragTo = (e: MouseEvent) => {
+    const { col, row, sideRight } = renderer.cellAt(e.clientX, e.clientY);
+    const key = `${row}:${col}:${sideRight}`;
+    if (key === lastCell) return;
+    lastCell = key;
+    extendDrag(e);
+  };
+
+  // The button is up in a move. WebKit asks the mouse for that, not the event, so the `mouseup` may be still to come
+  // (and has the place): the press ends by itself only when none does, as when the button went up outside the window.
+  let released: ReturnType<typeof setTimeout> | undefined;
+  const heldAgain = () => {
+    clearTimeout(released);
+    released = undefined;
+  };
+
+  /** The button went up, or it did where no event told. */
   const endDrag = () => {
+    heldAgain();
     stopEdge();
     selecting = false;
     pending = null;
     if (moved && options.copyOnSelect) copy();
   };
   const releaseProgram = (e: MouseEvent) => {
+    heldAgain();
     // X10 reports presses only.
     if (pressed && screen.modes.mouse !== 'x10' && screen.modes.mouse !== 'none') {
       const { col, row } = renderer.cellAt(e.clientX, e.clientY);
@@ -549,6 +580,8 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     // What the pointer brings about (a paste, the program's own click) comes after what was being written.
     input?.settle();
     e.preventDefault();
+    heldAgain();
+    tellsButtons = e.buttons !== 0;
     const { col, row, sideRight } = renderer.cellAt(e.clientX, e.clientY);
     // A press on scrollback (a collapsed fold too) is the view's: the program has no such line.
     if (programOwns(e) && screen.liveLineAt(row) !== undefined) {
@@ -587,8 +620,13 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   on(win, 'mousemove', (ev) => {
     const e = ev as MouseEvent;
     lastPointer = { x: e.clientX, y: e.clientY };
-    if (selecting && !(e.buttons & 1)) endDrag();
-    if (pressed && pressed !== 'none' && !(e.buttons & BUTTON_BIT[pressed])) releaseProgram(e);
+    const button = selecting ? 1 : pressed && pressed !== 'none' ? BUTTON_BIT[pressed] : 0;
+    if (tellsButtons && button && !(e.buttons & button)) {
+      stopEdge();
+      released ??= setTimeout(() => (selecting ? endDrag() : releaseProgram(e)), RELEASE_MS);
+      return;
+    }
+    heldAgain();
     if (selecting) {
       if (pastEdge(e.clientY) === 0) stopEdge();
       else if (edge) edge.at = e;
@@ -596,11 +634,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
         edge = { timer: setInterval(edgeStep, EDGE_MS), at: e, lines: 1 };
         edgeStep();
       }
-      const { col, row, sideRight } = renderer.cellAt(e.clientX, e.clientY);
-      const key = `${row}:${col}:${sideRight}`;
-      if (key === lastCell) return;
-      lastCell = key;
-      extendDrag(e);
+      dragTo(e);
       return;
     }
     // Motion only when the program asked for it: 'drag' while a button
@@ -623,6 +657,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       return;
     }
     if (!selecting) return;
+    if (released) dragTo(e);
     endDrag();
     if (!moved) {
       // A click, not a drag: activate the link under it.
@@ -635,6 +670,11 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       const link = options.onLink && modifierHeld(e, linkModifier()) ? screen.linkAt(row, col) : undefined;
       if (link) options.onLink!(link.uri, { kind: link.kind, text: link.text, ...(link.joined ? { joined: true } : {}), event: e });
     }
+  });
+
+  // Whatever took the window's focus takes the `mouseup` too.
+  on(win, 'blur', () => {
+    if (selecting) endDrag();
   });
 
   on(container, 'mousemove', (e) => {
@@ -929,6 +969,11 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     marks: () => screen.marks(),
     place: (p) => screen.place(p),
     forget() {
+      // A drag was over the rows of the session before.
+      heldAgain();
+      stopEdge();
+      selecting = false;
+      pending = null;
       screen.forget();
       setColors(NO_COLORS);
     },
@@ -940,6 +985,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     },
     dispose() {
       observer.disconnect();
+      heldAgain();
       stopEdge();
       for (const d of disposers) d();
       a11y?.dispose();

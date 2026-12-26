@@ -342,6 +342,21 @@ describe('link detection', () => {
     expect(s.linkAt(0, 3)?.text).toHaveLength(30 * COLS);
   });
 
+  it('an address made of closers and full stops is read in no time', () => {
+    const s = new RemoteScreen(COLS, 700);
+    const text = `https://e.org/${'.'.repeat(4900)}a${')'.repeat(4900)}`;
+    const lines = Array.from({ length: Math.ceil(text.length / COLS) }, (_, i) => lineAt(i, i, text.slice(i * COLS, (i + 1) * COLS), (i + 1) * COLS < text.length));
+    s.apply(snapshot(0, [], { rows: 700, lines }));
+    const from = performance.now();
+    expect(s.linkAt(0, 3)?.uri).toBe(text.slice(0, -4900));
+    expect(performance.now() - from).toBeLessThan(500);
+    // In any order: what is around the address goes, its own stays.
+    for (const [shown, uri] of [['[(https://e.org/a)]', 'https://e.org/a'], ['(https://e.org/a_(b).)', 'https://e.org/a_(b)']]) {
+      s.apply(snapshot(0, [shown], { rows: 700, seq: 1 }));
+      expect(s.linkAt(0, 6)?.uri).toBe(uri);
+    }
+  });
+
   it('joinFullRows: an address that fills its row goes on in the next, and says so', () => {
     let tmux = false;
     const s = new RemoteScreen(COLS, 8, { joinFullRows: () => tmux });
@@ -362,6 +377,13 @@ describe('link detection', () => {
     expect(s.linkAt(4, 3)).toMatchObject({ uri: 'https://e.org/other/' });
     // The last address takes in Hangul, as one the program wrapped would.
     expect(s.linkAt(6, 3)).toMatchObject({ uri: 'https://e.org/abcdef한글', joined: true });
+
+    // Text without a blank before it, on a row that follows a full one.
+    show('aaaa bbbb cccc ddddd', 'x(https://e.org/abcd', 'efgh rest');
+    for (const line of [1, 2]) expect(s.linkAt(line, 2)).toMatchObject({ uri: 'https://e.org/abcdefgh', line: 1, startCol: 2 });
+    // An address inside another is a part of it, on every row.
+    show('up https://e.org/?u=', 'x&v=https://e.org/ab', 'cd rest');
+    for (const line of [0, 1, 2]) expect(s.linkAt(line, 1 + 8 * +(line < 2))?.uri).toBe('https://e.org/?u=x&v=https://e.org/abcd');
 
     // The next row is not held yet: whether the address goes on there is not known.
     const part = new RemoteScreen(COLS, ROWS, { joinFullRows: () => true });

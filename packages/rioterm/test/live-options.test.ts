@@ -267,7 +267,7 @@ describe('macOS Option key', () => {
     expect(sent).toHaveLength(1);
   });
 
-  it('Option as Meta sends the key of the layout, and what Shift makes of it where that is known', () => {
+  it('Option as Meta sends the key of the layout, and what Shift makes of it there', () => {
     platform('MacIntel');
     const { h, sent, key } = mount({ macOptionIsMeta: true });
     h.apply(snapshot(['', '', '', '']));
@@ -283,9 +283,16 @@ describe('macOS Option key', () => {
     expect([meta('.', 'Period', 190), meta('>', 'Period', 190, true), meta('_', 'Minus', 189, true)]).toEqual(['.', '>', '_']);
     // Russian: no Latin letters, so it is the key's place.
     expect([meta('и', 'KeyB', 66), meta('И', 'KeyB', 66, true)]).toEqual(['b', 'B']);
-    // French: A is where Q is, the comma where M is, and Shift+; is a full stop.
+    // French: A is where Q is, the comma where M is, Shift+; is a full stop, and `:` needs no Shift.
     expect([meta('æ', 'KeyQ', 65), meta('Æ', 'KeyQ', 65, true), meta('∞', 'KeyM', 188)]).toEqual(['a', 'A', ',']);
-    expect(meta('…', 'Comma', 190, true)).toBe(',');
+    expect([meta('…', 'Comma', 190, true), meta('÷', 'Period', 186)]).toEqual(['.', ':']);
+    // German: < > on the key beside the left Shift, + next to Ü, - and _ where the slash is, Shift+, for the semicolon.
+    expect([meta('≤', 'Backquote', 188), meta('≥', 'Backquote', 190, true), meta('±', 'BracketRight', 187)]).toEqual(['<', '>', '+']);
+    expect([meta('–', 'Slash', 189), meta('—', 'Slash', 189, true), meta('˛', 'Comma', 186, true)]).toEqual(['-', '_', ';']);
+    // Dvorak has = where the German + is.
+    expect([meta('≠', 'BracketRight', 187), meta('±', 'BracketRight', 187, true)]).toEqual(['=', '+']);
+    // The numeric keypad's own symbols are chords too.
+    expect([meta('-', 'NumpadSubtract', 109), meta('.', 'NumpadDecimal', 110), meta('5', 'Numpad5', 101)]).toEqual(['-', '.', '5']);
   });
 
   it('Option as Meta still types the symbols a layout has nowhere else', () => {

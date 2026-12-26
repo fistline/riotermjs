@@ -278,7 +278,8 @@ const WORD_END = /^[:;,.]$/;
 // (not the letters 々〆〇) is the sentence's, never the address's.
 const URL_RE =
   /\b(?:https?|ftp|file):\/\/[^\s<>"'`\u0000\u2018-\u201f\u2026\u3001-\u3004\u3008-\u3020\u3030\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
-const TRAILING = /[.,;:!?]+$/;
+const TRAILING = '.,;:!?';
+const CLOSERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
 /** What an address goes on with at the start of the next row, and one starting there instead. */
 const URL_REST = new RegExp(`^${URL_RE.source.slice(URL_RE.source.lastIndexOf('['))}`);
 const URL_START = /^(?:https?|ftp|file):\/\//;
@@ -292,6 +293,32 @@ const LINK_CHARS = 16_384;
  */
 const PARTICLE =
   /^([!-~]*[A-Za-z0-9)\]}])(?:을|를|은|는|이|가|에|의|로|와|과|도|만|나|랑|으로|에서|에게|까지|부터|처럼|보다|이나|이랑|하고|(?:이)?(?:라|란|라는|라고|며|고|다)|입니다|인데|에는|에도|에만|에서는|에서도|으로는|로는|까지는|부터는)$/;
+
+/** By index: a pattern such as / +$/ tries every run of blanks inside a long text too. */
+function withoutEnd(text: string, chars: string): string {
+  let end = text.length;
+  while (end > 0 && chars.includes(text[end - 1])) end--;
+  return end === text.length ? text : text.slice(0, end);
+}
+
+/** An address without the sentence around it: punctuation, a particle, closers of what opened before it ("(see https://x.y/a)"). */
+function bareAddress(raw: string): string {
+  const text = withoutEnd(withoutEnd(raw, TRAILING).replace(PARTICLE, '$1'), TRAILING);
+  const unclosed: Record<string, number> = { '(': 0, '[': 0, '{': 0 };
+  for (const c of text) {
+    if (c in unclosed) unclosed[c]++;
+    else if (c in CLOSERS) unclosed[CLOSERS[c]]--;
+  }
+  let end = text.length;
+  for (; end > 0; end--) {
+    const open = CLOSERS[text[end - 1]];
+    if (open) {
+      if (unclosed[open] >= 0) break;
+      unclosed[open]++;
+    } else if (end === text.length || !TRAILING.includes(text[end - 1])) break;
+  }
+  return text.slice(0, end);
+}
 
 export interface RemoteScreenOptions {
   /**
@@ -1244,16 +1271,20 @@ export class RemoteScreen implements RenderSource {
   private rowText(row: Row, from: number, to: number, trim = true): string {
     let text = '';
     for (let col = from; col <= to && col < this.options.cols; col++) text += this.cellText(row, col);
-    return trim ? text.replace(/ +$/, '') : text;
+    return trim ? withoutEnd(text, ' ') : text;
+  }
+
+  /** The second cell of a wide character. */
+  private isSpacer(id: number, col: number): boolean {
+    const row = this.rowsById.get(id);
+    return !!row && col > 0 && col < this.options.cols && ((row.cells[col * CELL_WORDS] >>> 21) & 0b11) === WIDE_SPACER;
   }
 
   /** 0 blank, 1 separator, 2 word character. A spacer reads as its wide lead. */
   private charClass(id: number, col: number): number {
     const row = this.rowsById.get(id);
     if (!row) return 0;
-    let c = col;
-    if (((row.cells[c * CELL_WORDS] >>> 21) & 0b11) === WIDE_SPACER && c > 0) c--;
-    const t = this.cellText(row, c);
+    const t = this.cellText(row, this.isSpacer(id, col) ? col - 1 : col);
     if (t === ' ' || t === '') return 0;
     return this.separators.includes(t) || DRAWN_LINE.test(t) ? 1 : 2;
   }
@@ -1261,10 +1292,12 @@ export class RemoteScreen implements RenderSource {
   /** Word (or blank run) at a position, following soft wraps both ways. */
   private wordBounds(at: [number, number]): [[number, number], [number, number]] {
     const cols = this.options.cols;
+    if (this.isSpacer(at[0], at[1])) at = [at[0], at[1] - 1];
     const cls = this.charClass(at[0], at[1]);
-    if (cls === 1) return [at, at];
+    // A separator is alone.
+    const reach = cls === 1 ? 0 : cols * 8;
     let [sid, sc] = at;
-    for (let guard = 0; guard < cols * 8; guard++) {
+    for (let guard = 0; guard < reach; guard++) {
       let pid = sid;
       let pc = sc - 1;
       if (pc < 0) {
@@ -1277,7 +1310,7 @@ export class RemoteScreen implements RenderSource {
       sc = pc;
     }
     let [eid, ec] = at;
-    for (let guard = 0; guard < cols * 8; guard++) {
+    for (let guard = 0; guard < reach; guard++) {
       let nid = eid;
       let nc = ec + 1;
       if (nc >= cols) {
@@ -1291,8 +1324,7 @@ export class RemoteScreen implements RenderSource {
     }
     if (cls === 2) [eid, ec] = this.withoutSentence(at, [eid, ec]);
     // A wide lead at the end covers its spacer too.
-    const er = this.rowsById.get(eid);
-    if (er && ec + 1 < cols && ((er.cells[(ec + 1) * CELL_WORDS] >>> 21) & 0b11) === WIDE_SPACER) ec++;
+    if (this.isSpacer(eid, ec + 1)) ec++;
     return [[sid, sc], [eid, ec]];
   }
 
@@ -1449,7 +1481,7 @@ export class RemoteScreen implements RenderSource {
       text += this.rowText(row, l.start, l.end, false);
       last = l;
     }
-    return text.replace(/ +$/, '');
+    return withoutEnd(text, ' ');
   }
 
   /** A row's logical line and the addresses that reach into it, cached until any row changes. */
@@ -1457,7 +1489,8 @@ export class RemoteScreen implements RenderSource {
     const join = this.detectUrls && !!this.joinFullRows?.();
     const cached = this.urlCache.get(id);
     if (cached && cached.gen === this.gen && cached.join === join) return cached;
-    if (this.urlCache.size > 256) this.urlCache.clear();
+    // Each holds a whole logical line, which can be the length of a book.
+    if (this.urlCache.size >= 8) this.urlCache.clear();
     const line = this.logicalLine(id);
     const entry = { gen: this.gen, join, line, hits: this.detectUrls ? this.urlsOf(line, join) : [] };
     this.urlCache.set(id, entry);
@@ -1493,18 +1526,21 @@ export class RemoteScreen implements RenderSource {
   private urlsOf(line: LogicalLine, join: boolean): UrlHit[] {
     const own = this.matchUrls(line, join);
     if (!join) return own;
-    // Its first characters may belong to an address that starts further up.
+    // Its first characters may belong to an address that starts further up: in the farthest row that has one reaching here.
+    const above: LogicalLine[] = [];
     let top = line;
     for (let read = 0; read < LINK_CHARS; read += top.text.length) {
       if ((top !== line && /\s/.test(top.text)) || !URL_REST.test(top.text) || URL_START.test(top.text)) break;
       if (!this.rowsById.has(top.rows[0] - 1)) break;
-      const above = this.logicalLine(top.rows[0] - 1);
-      if (/\s$/.test(above.text)) break;
-      top = above;
+      top = this.logicalLine(top.rows[0] - 1);
+      if (/\s/.test(top.text.slice(-1))) break;
+      above.unshift(top);
     }
-    const over = top === line ? undefined : this.matchUrls(top, true).at(-1);
-    if (!over || cmp(over.end, line.pos[0]) < 0) return own;
-    return [over, ...own.filter((h) => cmp(h.start, over.end) > 0)];
+    for (const from of above) {
+      const over = this.matchUrls(from, true).at(-1);
+      if (over && cmp(over.end, line.pos[0]) >= 0) return [over, ...own.filter((h) => cmp(h.start, over.end) > 0)];
+    }
+    return own;
   }
 
   /** The addresses that start in a line. With `join` one that fills it goes on in the rows below. */
@@ -1534,13 +1570,7 @@ export class RemoteScreen implements RenderSource {
       }
       // Part of an address is another address: none is better.
       if ((full && end.cut[1]) || raw.length > LINK_CHARS) continue;
-      let uri = raw.replace(TRAILING, '').replace(PARTICLE, '$1').replace(TRAILING, '');
-      // Drop closers that do not close anything inside the URL: "(see https://x.y/a)".
-      for (const [open, close] of [['(', ')'], ['[', ']'], ['{', '}']]) {
-        while (uri.endsWith(close) && uri.split(open).length < uri.split(close).length) {
-          uri = uri.slice(0, -1).replace(TRAILING, '');
-        }
-      }
+      const uri = bareAddress(raw);
       if (uri.length <= 9) continue;
       const last = pos[uri.length - 1];
       hits.push({ start: pos[0], end: last, uri, ...(last[0] > line.rows[1] ? { joined: true } : {}) });
