@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { RemoteScreen, mountRemote, type Fold, type MountRemoteOptions, type WireFrame, type WireInput } from '../src/remote-entry.js';
 import { installRecordingContext } from './canvas-context.js';
+import { pointerInit } from './pointer.js';
 import { NO_MODES, cursorAt, wireFrame, type LooseFrame } from './wire-frames.js';
 
 const COLS = 20;
@@ -233,10 +234,11 @@ describe('the pointer over folds', () => {
       h.dispose();
       parent.remove();
     });
+    const held = pointerInit(() => h.renderer.cellWidth);
     const mouse = (type: string, r: number, c: number, init: MouseEventInit = {}) =>
       (parent.firstElementChild as HTMLElement).dispatchEvent(new MouseEvent(type, {
         bubbles: true, cancelable: true,
-        clientX: c * h.renderer.cellWidth + 1, clientY: r * h.renderer.cellHeight + 1, ...init,
+        ...held(type, c, init), clientY: r * h.renderer.cellHeight + 1, ...init,
       }));
     return { h, sent, mouse };
   }

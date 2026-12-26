@@ -345,13 +345,17 @@ export class RemoteScreen implements RenderSource {
   /**
    * anchor/head are the selection ends. For word/line selections `unit`
    * is the first word/line: extending keeps it whole and snaps the other
-   * end to word/line bounds.
+   * end to word/line bounds. A pointer's selection runs between edges of
+   * cells: `from` is the first one, and with the other on the same edge
+   * nothing is selected (`empty`).
    */
   private sel: {
     anchor: [number, number];
     head: [number, number];
     kind: SelectionKind;
     unit?: [[number, number], [number, number]];
+    from?: [number, number];
+    empty?: boolean;
   } | null = null;
   private updateListeners = new Set<() => void>();
   private resyncListeners = new Set<() => void>();
@@ -568,7 +572,7 @@ export class RemoteScreen implements RenderSource {
   private takeSelection(sel: ViewPlace['sel'], fresh: boolean): void {
     const old = this.sel;
     this.sel = null;
-    if (!sel || (!old && !fresh)) return;
+    if (!sel || ((!old || old.empty) && !fresh)) return;
     const start: [number, number] = [sel.start.rowId, sel.start.col];
     const end: [number, number] = [sel.end.rowId, sel.end.col];
     const back = !!old && cmp(old.head, old.anchor) < 0;
@@ -1004,40 +1008,75 @@ export class RemoteScreen implements RenderSource {
   /**
    * Start a selection at a viewport cell. 'word' (double click) and 'line'
    * (triple click) snap to word / logical-line bounds and keep snapping
-   * while extended.
+   * while extended. With `sideRight` (the pointer is in the right half of
+   * the cell) the selection starts at the nearer edge of the cell and is
+   * empty until it is extended past the middle of one; without it the cell
+   * itself is the start.
    */
-  selectionBegin(viewportLine: number, col: number, kind: SelectionKind = 'simple', _sideRight?: boolean): void {
-    this.selectionBeginAt(...this.posAt(viewportLine, col), kind);
+  selectionBegin(viewportLine: number, col: number, kind: SelectionKind = 'simple', sideRight?: boolean): void {
+    this.selectionBeginAt(...this.posAt(viewportLine, col), kind, sideRight);
   }
 
   /** selectionBegin at a row id: the row may have scrolled since the press. */
-  selectionBeginAt(rowId: number, col: number, kind: SelectionKind = 'simple'): void {
+  selectionBeginAt(rowId: number, col: number, kind: SelectionKind = 'simple', sideRight?: boolean): void {
     const at: [number, number] = [rowId, col];
     if (kind === 'word' || kind === 'line') {
       const unit = kind === 'word' ? this.wordBounds(at) : this.lineBounds(at[0]);
       this.sel = { anchor: unit[0], head: unit[1], kind, unit };
     } else {
       this.sel = { anchor: at, head: at, kind };
+      if (sideRight !== undefined) Object.assign(this.sel, { from: this.edgeOf(at, sideRight), empty: true });
     }
     this.allDirty = true;
     this.emitUpdate();
   }
 
-  selectionUpdate(viewportLine: number, col: number, _sideRight?: boolean): void {
+  selectionUpdate(viewportLine: number, col: number, sideRight?: boolean): void {
     if (!this.sel) return;
-    this.extendTo(this.posAt(viewportLine, col));
+    this.extendTo(this.posAt(viewportLine, col), sideRight);
   }
 
   /** Shift-click: move the far end of the selection (from the cursor if none). */
-  selectionExtend(viewportLine: number, col: number): void {
+  selectionExtend(viewportLine: number, col: number, sideRight?: boolean): void {
     if (!this.sel) {
       const cur = this.cursorPos();
       this.sel = { anchor: cur, head: cur, kind: 'simple' };
     }
-    this.extendTo(this.posAt(viewportLine, col));
+    this.extendTo(this.posAt(viewportLine, col), sideRight);
   }
 
-  private extendTo(at: [number, number]): void {
+  /** The edge a pointer in a cell is nearer to: the column right of it. A wide character has its middle between its cells. */
+  private edgeOf([id, col]: [number, number], sideRight: boolean): [number, number] {
+    const wide = ((this.rowsById.get(id)?.cells[col * CELL_WORDS] ?? 0) >>> 21) & 0b11;
+    const right = wide === WIDE_WIDE ? false : wide === WIDE_SPACER ? true : sideRight;
+    return [id, right ? col + 1 : col];
+  }
+
+  /** Select the cells between the first edge and `to`. */
+  private selectBetween(to: [number, number]): void {
+    const s = this.sel!;
+    const block = s.kind === 'block';
+    const onward = block ? s.anchor[1] <= s.head[1] : cmp(s.anchor, s.head) <= 0;
+    s.from ??= onward ? s.anchor : [s.anchor[0], s.anchor[1] + 1];
+    const from = s.from;
+    if (block) {
+      const back = to[1] < from[1];
+      s.anchor = [from[0], back ? from[1] - 1 : from[1]];
+      s.head = [to[0], back ? to[1] : to[1] - 1];
+      s.empty = from[1] === to[1];
+      return;
+    }
+    const cols = this.options.cols;
+    const after = ([id, edge]: [number, number]): [number, number] => (edge >= cols ? [id + 1, 0] : [id, edge]);
+    const before = ([id, edge]: [number, number]): [number, number] => (edge <= 0 ? [id - 1, cols - 1] : [id, edge - 1]);
+    const back = cmp(to, from) < 0;
+    s.anchor = back ? before(from) : after(from);
+    s.head = back ? after(to) : before(to);
+    // Between the end of a row and the start of the next there is no cell.
+    s.empty = back ? cmp(s.head, s.anchor) > 0 : cmp(s.anchor, s.head) > 0;
+  }
+
+  private extendTo(at: [number, number], sideRight?: boolean): void {
     const s = this.sel!;
     if (s.unit) {
       const [us, ue] = s.unit;
@@ -1049,8 +1088,11 @@ export class RemoteScreen implements RenderSource {
         s.anchor = us;
         s.head = cmp(be, ue) > 0 ? be : ue;
       }
-    } else {
+    } else if (sideRight === undefined) {
       s.head = at;
+      s.empty = false;
+    } else {
+      this.selectBetween(this.edgeOf(at, sideRight));
     }
     this.allDirty = true;
     this.emitUpdate();
@@ -1077,7 +1119,7 @@ export class RemoteScreen implements RenderSource {
   }
 
   hasSelection(): boolean {
-    return this.sel !== null;
+    return this.sel !== null && !this.sel.empty;
   }
 
   /** The selection in row-id coordinates (for asking the VT for rows this view lacks). */
@@ -1122,7 +1164,7 @@ export class RemoteScreen implements RenderSource {
   }
 
   private orderedEnds(): { start: [number, number]; end: [number, number]; isBlock: boolean } | null {
-    if (!this.sel) return null;
+    if (!this.sel || this.sel.empty) return null;
     const { anchor, head, kind } = this.sel;
     const isBlock = kind === 'block';
     if (isBlock) {

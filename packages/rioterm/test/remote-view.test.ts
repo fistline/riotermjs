@@ -22,6 +22,7 @@ import {
   type WireModes,
 } from '../src/remote-entry.js';
 import { installRecordingContext, type RecordingContext } from './canvas-context.js';
+import { pointerInit } from './pointer.js';
 import { NO_MODES, cursorAt, wireFrame, type LooseFrame, type LooseLine } from './wire-frames.js';
 
 const COLS = 20;
@@ -64,9 +65,10 @@ function mount(opts: MountRemoteOptions = {}) {
   const ch = h.renderer.cellHeight;
   const at = (row: number, col: number) => ({ clientX: col * cw + 1, clientY: row * ch + 1 });
   const container = parent.firstElementChild as HTMLElement;
+  const held = pointerInit(() => cw);
   const mouse = (type: string, row: number, col: number, init: MouseEventInit = {}) => {
     const E = type === 'wheel' ? WheelEvent : MouseEvent;
-    const full = { bubbles: true, cancelable: true, ...at(row, col), ...init };
+    const full = { bubbles: true, cancelable: true, ...at(row, col), ...held(type, col, init), ...init };
     const e = new E(type, full);
     // happy-dom's WheelEvent is not a MouseEvent (browsers' is): give it the
     // pointer position and modifiers a browser would carry.
@@ -205,6 +207,107 @@ describe('per-view selection', () => {
 });
 
 // ------------------------------------------------------------ links
+
+describe('a drag', () => {
+  const px = (h: RemoteHandle, col: number) => ({ clientX: col * h.renderer.cellWidth });
+
+  it('takes a cell once the pointer is past its middle, both ways, also in a block and a wide character', () => {
+    const { h, mouse } = mount();
+    h.apply(snapshot(0, ['abcdefgh', '한글한글', 'ABCDEFGH', '']));
+    const drag = (from: [number, number], to: [number, number], init: MouseEventInit = {}) => {
+      mouse('mousedown', from[0], 0, { ...px(h, from[1]), ...init });
+      mouse('mousemove', to[0], 0, { ...px(h, to[1]), ...init });
+      mouse('mouseup', to[0], 0, { ...px(h, to[1]), ...init });
+      return h.getSelection();
+    };
+    expect(drag([0, 1.2], [0, 4.2])).toBe('bcd');
+    expect(drag([0, 1.8], [0, 4.8])).toBe('cde');
+    expect(drag([0, 4.8], [0, 1.2])).toBe('bcde');
+    expect(drag([0, 4.2], [0, 1.8])).toBe('cd');
+    expect(drag([0, 2.1], [0, 2.4])).toBeUndefined();
+    expect(drag([0, 2.1], [0, 2.9])).toBe('c');
+    // Down to the edge of the next row: the row, and nothing of the next one.
+    expect(drag([0, 0.2], [1, 0.2])).toBe('abcdefgh');
+    expect(drag([1, 0.2], [0, 6.8])).toBe('h');
+    expect(drag([1, 0.8], [1, 5.2])).toBe('한글한');
+    expect(drag([1, 1.2], [1, 2.8])).toBeUndefined();
+    expect(drag([0, 4.8], [2, 1.8], { altKey: true })).toBe('cde\n글한\nCDE');
+  });
+
+  it('goes on scrolling while it is held past the edge, faster the further it is', () => {
+    vi.useFakeTimers();
+    cleanups.push(() => vi.useRealTimers());
+    const { h, mouse } = mount({ overscan: 0 });
+    const ch = h.renderer.cellHeight;
+    h.renderer.element.getBoundingClientRect = () => new DOMRect(0, 0, COLS * h.renderer.cellWidth, ROWS * ch);
+    h.apply(snapshot(1000, ['a', 'b', 'c', 'd']));
+    const scrolled = (ms: number) => {
+      const before = h.screen.displayOffset();
+      vi.advanceTimersByTime(ms);
+      return h.screen.displayOffset() - before;
+    };
+    mouse('mousedown', 2, 0);
+    mouse('mousemove', 0, 0, { clientY: -1 });
+    expect(h.screen.displayOffset()).toBe(1);
+    const slow = scrolled(1000);
+    expect(slow).toBeGreaterThan(5);
+    mouse('mousemove', 0, 0, { clientY: -4 * ch });
+    const fast = scrolled(1000);
+    expect(fast).toBeGreaterThan(5 * slow);
+    expect(h.screen.selectionRange()).toMatchObject({ start: { rowId: 1000 - 1 - slow - fast }, end: { rowId: 1001 } });
+    // Back inside it stands still; below it goes down again, until the button goes up.
+    mouse('mousemove', 1, 0);
+    expect(scrolled(1000)).toBe(0);
+    mouse('mousemove', 0, 0, { clientY: 5 * ch });
+    expect(scrolled(1000)).toBeLessThan(-5);
+    mouse('mouseup', 0, 0, { clientY: 5 * ch });
+    expect(scrolled(1000)).toBe(0);
+  });
+
+  it('ends where the button went up unseen, for the view and for the program', () => {
+    const copied: string[] = [];
+    const { h, mouse, sent } = mount({ onCopy: (t) => copied.push(t), copyOnSelect: true });
+    h.apply(snapshot(0, ['hello world', '', '', '']));
+    mouse('mousedown', 0, 0);
+    mouse('mousemove', 0, 4);
+    mouse('mousemove', 0, 9, { buttons: 0 });
+    mouse('mousemove', 0, 10);
+    expect(h.getSelection()).toBe('hello');
+    expect(copied).toEqual(['hello']);
+
+    h.apply(damage(0, ['hello world', '', '', ''], { modes: modes({ mouse: 'drag' }) }));
+    mouse('mousedown', 0, 0);
+    mouse('mousemove', 1, 2, { buttons: 0 });
+    mouse('mouseup', 1, 2);
+    expect(sent.flatMap((e) => (e.type === 'mouse' ? [[e.action.kind, e.button, e.row]] : []))).toEqual([['press', 'left', 0], ['release', 'left', 1]]);
+  });
+
+  it('Ctrl+click on a Mac is a right click, except for a program with the mouse and for links on Ctrl', () => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis.navigator, 'platform');
+    const platform = (value: string) => Object.defineProperty(globalThis.navigator, 'platform', { value, configurable: true });
+    platform('Linux x86_64');
+    cleanups.push(() => (desc ? Object.defineProperty(globalThis.navigator, 'platform', desc) : delete (globalThis.navigator as { platform?: string }).platform));
+    const opened: string[] = [];
+    const { h, mouse, sent } = mount({ rightClickSelectsWord: true, onLink: (uri) => opened.push(uri), linkModifier: 'meta' });
+    const click = (col: number, init: MouseEventInit = { ctrlKey: true }) => {
+      mouse('mousedown', 0, col, init);
+      mouse('mouseup', 0, col, init);
+    };
+    h.apply(snapshot(0, ['one https://e.org/a', '', '', '']));
+    click(1);
+    expect(h.getSelection()).toBeUndefined();
+    platform('MacIntel');
+    click(1);
+    expect(h.getSelection()).toBe('one');
+    h.setOptions({ linkModifier: 'ctrl' });
+    click(6);
+    expect(opened).toEqual(['https://e.org/a']);
+    h.setOptions({ linkModifier: 'meta' });
+    h.apply(damage(0, ['one two', '', '', ''], { modes: modes({ mouse: 'click' }) }));
+    click(5);
+    expect(sent.at(-2)).toMatchObject({ type: 'mouse', action: { kind: 'press' }, button: 'left', mods: { ctrl: true } });
+  });
+});
 
 describe('links', () => {
   it('activates on click with the modifier only, and underlines while armed', () => {

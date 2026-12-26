@@ -196,6 +196,14 @@ function buttonOf(button: number): MouseButton | undefined {
   return button === 0 ? 'left' : button === 1 ? 'middle' : button === 2 ? 'right' : undefined;
 }
 
+const BUTTON_BIT = { left: 1, right: 2, middle: 4 };
+
+/** A drag held past the edge of the view scrolls: how often, and lines a second at the edge, per row past it, at most. */
+const EDGE_MS = 15;
+const EDGE_LINES = 10;
+const EDGE_LINES_PER_ROW = 30;
+const EDGE_LINES_MAX = 400;
+
 function modifierHeld(m: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>, which: LinkModifier): boolean {
   switch (which) {
     case 'none':
@@ -458,7 +466,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   let programPress = false;
   let selecting = false;
   let moved = false;
-  let pending: { rowId: number; col: number; kind: 'simple' | 'block' } | null = null;
+  let pending: { rowId: number; col: number; sideRight: boolean; kind: 'simple' | 'block' } | null = null;
   let lastCell = '';
   let lastPointer: { x: number; y: number } | null = null;
   type ModState = Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>;
@@ -479,13 +487,65 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     container.style.cursor = link || overFold ? 'pointer' : '';
   };
 
+  /** The far end of the selection goes where the pointer is. */
+  const extendDrag = (e: { clientX: number; clientY: number }) => {
+    const { col, row, sideRight } = renderer.cellAt(e.clientX, e.clientY);
+    if (pending) {
+      screen.selectionBeginAt(pending.rowId, pending.col, pending.kind, pending.sideRight);
+      pending = null;
+    }
+    screen.selectionUpdate(row, col, sideRight);
+    // Within half a cell of the press it is a click still.
+    moved ||= screen.hasSelection();
+  };
+
+  // Past the top or bottom edge the view scrolls for as long as the pointer stays there, faster the further it is.
+  let edge: { timer: ReturnType<typeof setInterval>; at: { clientX: number; clientY: number }; lines: number } | null = null;
+  /** Pixels past the edge; negative above it. */
+  const pastEdge = (y: number) => {
+    const { top, bottom, height } = renderer.element.getBoundingClientRect();
+    return height === 0 || (y >= top && y <= bottom) ? 0 : y < top ? y - top : y - bottom;
+  };
+  const stopEdge = () => {
+    clearInterval(edge?.timer);
+    edge = null;
+  };
+  const edgeStep = () => {
+    if (!edge) return;
+    const past = pastEdge(edge.at.clientY);
+    const rows = Math.abs(past) / renderer.cellHeight;
+    edge.lines += (Math.min(EDGE_LINES_MAX, EDGE_LINES + rows * EDGE_LINES_PER_ROW) * EDGE_MS) / 1000;
+    const whole = Math.trunc(edge.lines);
+    if (whole === 0) return;
+    edge.lines -= whole;
+    screen.scrollLines(past < 0 ? whole : -whole);
+    extendDrag(edge.at);
+  };
+
+  /** The button went up, or it did where no event told (outside the window). */
+  const endDrag = () => {
+    stopEdge();
+    selecting = false;
+    pending = null;
+    if (moved && options.copyOnSelect) copy();
+  };
+  const releaseProgram = (e: MouseEvent) => {
+    // X10 reports presses only.
+    if (pressed && screen.modes.mouse !== 'x10' && screen.modes.mouse !== 'none') {
+      const { col, row } = renderer.cellAt(e.clientX, e.clientY);
+      send({ type: 'mouse', action: { kind: 'release' }, button: pressed, col, row: programRow(row), mods: modsOf(e) });
+    }
+    pressed = null;
+    programPress = false;
+  };
+
   on(container, 'mousedown', (e) => {
     if ((e.target as HTMLElement).dataset?.rioScrollbar) return;
     (textarea ?? container).focus();
     // What the pointer brings about (a paste, the program's own click) comes after what was being written.
     input?.settle();
     e.preventDefault();
-    const { col, row } = renderer.cellAt(e.clientX, e.clientY);
+    const { col, row, sideRight } = renderer.cellAt(e.clientX, e.clientY);
     // A press on scrollback (a collapsed fold too) is the view's: the program has no such line.
     if (programOwns(e) && screen.liveLineAt(row) !== undefined) {
       const button = buttonOf(e.button);
@@ -494,14 +554,15 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       if (button) send({ type: 'mouse', action: { kind: 'press' }, button, col, row: programRow(row), mods: modsOf(e) });
       return;
     }
-    if (e.button === 2) {
+    // On a Mac Ctrl+click is the right click, unless Ctrl is for links.
+    if (e.button === 2 || (e.button === 0 && e.ctrlKey && isMac() && linkModifier() !== 'ctrl')) {
       if (options.rightClickSelectsWord && !screen.selectionContains(row, col)) screen.selectionBegin(row, col, 'word');
       return;
     }
     if (e.button !== 0) return;
-    lastCell = `${row}:${col}`;
+    lastCell = `${row}:${col}:${sideRight}`;
     if (e.shiftKey && screen.hasSelection()) {
-      screen.selectionExtend(row, col);
+      screen.selectionExtend(row, col, sideRight);
       selecting = moved = true;
       return;
     }
@@ -514,7 +575,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     screen.clearSelection();
     // Alt drags a block — unless it is Option forcing a plain selection over mouse tracking.
     const forced = screen.modes.mouse !== 'none' && optionForces(e);
-    pending = { rowId: screen.rowIdAt(row), col, kind: e.altKey && !forced ? 'block' : 'simple' };
+    pending = { rowId: screen.rowIdAt(row), col, sideRight, kind: e.altKey && !forced ? 'block' : 'simple' };
     selecting = true;
     moved = false;
   });
@@ -522,21 +583,20 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   on(win, 'mousemove', (ev) => {
     const e = ev as MouseEvent;
     lastPointer = { x: e.clientX, y: e.clientY };
+    if (selecting && !(e.buttons & 1)) endDrag();
+    if (pressed && pressed !== 'none' && !(e.buttons & BUTTON_BIT[pressed])) releaseProgram(e);
     if (selecting) {
-      // Dragging past the top or bottom edge scrolls the view.
-      const rect = renderer.element.getBoundingClientRect();
-      const outside = rect.height > 0 && (e.clientY < rect.top || e.clientY > rect.bottom);
-      if (outside) screen.scrollLines(e.clientY < rect.top ? 1 : -1);
-      const { col, row } = renderer.cellAt(e.clientX, e.clientY);
-      const key = `${row}:${col}`;
-      if (key === lastCell && !outside) return;
-      lastCell = key;
-      if (pending) {
-        screen.selectionBeginAt(pending.rowId, pending.col, pending.kind);
-        pending = null;
+      if (pastEdge(e.clientY) === 0) stopEdge();
+      else if (edge) edge.at = e;
+      else {
+        edge = { timer: setInterval(edgeStep, EDGE_MS), at: e, lines: 1 };
+        edgeStep();
       }
-      moved = true;
-      screen.selectionUpdate(row, col);
+      const { col, row, sideRight } = renderer.cellAt(e.clientX, e.clientY);
+      const key = `${row}:${col}:${sideRight}`;
+      if (key === lastCell) return;
+      lastCell = key;
+      extendDrag(e);
       return;
     }
     // Motion only when the program asked for it: 'drag' while a button
@@ -555,18 +615,11 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   on(win, 'mouseup', (ev) => {
     const e = ev as MouseEvent;
     if (programPress) {
-      // X10 reports presses only.
-      if (pressed && screen.modes.mouse !== 'x10' && screen.modes.mouse !== 'none') {
-        const { col, row } = renderer.cellAt(e.clientX, e.clientY);
-        send({ type: 'mouse', action: { kind: 'release' }, button: pressed, col, row: programRow(row), mods: modsOf(e) });
-      }
-      pressed = null;
-      programPress = false;
+      releaseProgram(e);
       return;
     }
     if (!selecting) return;
-    selecting = false;
-    pending = null;
+    endDrag();
     if (!moved) {
       // A click, not a drag: activate the link under it.
       const { col, row } = renderer.cellAt(e.clientX, e.clientY);
@@ -577,9 +630,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       }
       const link = options.onLink && modifierHeld(e, linkModifier()) ? screen.linkAt(row, col) : undefined;
       if (link) options.onLink!(link.uri, { kind: link.kind, text: link.text, ...(link.joined ? { joined: true } : {}), event: e });
-      return;
     }
-    if (options.copyOnSelect) copy();
   });
 
   on(container, 'mousemove', (e) => {
@@ -773,6 +824,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   const pause = () => {
     if (paused) return;
     paused = true;
+    stopEdge();
     renderer.pause();
     screen.pause();
     a11y?.pause();
@@ -878,6 +930,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     },
     dispose() {
       observer.disconnect();
+      stopEdge();
       for (const d of disposers) d();
       a11y?.dispose();
       renderer.dispose();

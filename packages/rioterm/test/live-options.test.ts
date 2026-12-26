@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { defaultTheme, mountRemote, type MountRemoteOptions, type WireFrame, type WireInput, type WireModes } from '../src/remote-entry.js';
 import { installRecordingContext, type RecordingContext } from './canvas-context.js';
+import { pointerInit } from './pointer.js';
 import { NO_MODES, wireFrame, type LooseLine } from './wire-frames.js';
 
 const COLS = 20;
@@ -57,8 +58,9 @@ function mount(opts: MountRemoteOptions = {}, parentStyle: Partial<CSSStyleDecla
   });
   const cw = () => h.renderer.cellWidth;
   const ch = () => h.renderer.cellHeight;
+  const held = pointerInit(cw);
   const mouse = (type: string, row: number, col: number, init: MouseEventInit = {}) => {
-    const full = { bubbles: true, cancelable: true, clientX: col * cw() + 1, clientY: row * ch() + 1, ...init };
+    const full = { bubbles: true, cancelable: true, ...held(type, col, init), clientY: row * ch() + 1, ...init };
     const e = type === 'wheel' ? new WheelEvent(type, full) : new MouseEvent(type, full);
     if (type === 'wheel') {
       for (const k of ['clientX', 'clientY', 'shiftKey', 'ctrlKey', 'altKey', 'metaKey'] as const) {

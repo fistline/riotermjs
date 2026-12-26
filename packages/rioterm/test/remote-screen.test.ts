@@ -202,6 +202,9 @@ describe('epochs and row marks', () => {
       expect(s.getSelection()).toBe('cdefg\nCDEFG\n23456');
       s.selectionUpdate(1, c1);
       expect(s.selectionRange()).toMatchObject({ start: { rowId: Math.min(l0, 1), col: 2 }, end: { rowId: Math.max(l0, 1), col: 6 } });
+      // With the pointer's half of the cell, as a drag that goes on.
+      s.selectionUpdate(l1, c1, c1 > c0);
+      expect(s.getSelection()).toBe('cdefg\nCDEFG\n23456');
     }
   });
 
