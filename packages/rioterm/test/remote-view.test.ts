@@ -517,6 +517,9 @@ describe('decorations and styles', () => {
     expect(drawn()).toEqual(['#111111', '#222222', '#333333', '#444444', '#555555']);
     h.setColors({ type: 'colors', fg: null, bg: null, cursor: null, palette: { 200: '#555555' } });
     expect(drawn()).toEqual(['#555555', '#666666']);
+    // They were that session's.
+    h.forget();
+    expect(drawn()).toEqual(['#666666', '#ff00d7']);
   });
 });
 

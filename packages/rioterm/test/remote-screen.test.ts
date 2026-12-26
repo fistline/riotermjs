@@ -189,6 +189,28 @@ describe('epochs and row marks', () => {
     expect([anew.rowIdAt(0), anew.following]).toEqual([7, false]);
   });
 
+  it('another session has the same epoch: nothing held by row id is of it, and its place is taken', () => {
+    const s = new RemoteScreen(COLS, ROWS, { overscan: 0 });
+    s.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13']));
+    s.setFolds(0, [{ id: 1, start: 2, end: 5, label: '> 4 lines', collapsed: true }]);
+    const readAndSelect = () => {
+      s.scrollLines(3);
+      s.selectionBegin(0, 1);
+      s.selectionUpdate(1, 1);
+    };
+    readAndSelect();
+    s.forget();
+    expect([s.textRow(3), s.hasSelection(), s.marks()]).toEqual(['r10', false, undefined]);
+    s.apply(snapshot(10, ['other', '', '', '']));
+    expect([s.following, s.hasSelection(), s.textRow(0), s.scrollLinesRange().history]).toEqual([true, false, 'other', 10]);
+
+    readAndSelect();
+    s.forget();
+    s.place({ type: 'place', epoch: 0, topRowId: 4, sel: null });
+    s.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13']));
+    expect([s.following, s.rowIdAt(0), s.hasSelection()]).toEqual([false, 4, false]);
+  });
+
   it('a block selection goes on from the corner it started at', () => {
     const rows = ['abcdefgh', 'ABCDEFGH', '01234567', ''];
     // Down to the left, and up to the right.

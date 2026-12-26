@@ -568,6 +568,20 @@ export class RemoteScreen implements RenderSource {
     if (place.epoch !== this.epochNo) this.nextPlace = place;
   }
 
+  /**
+   * What comes next is another session: whatever number its epoch has, nothing this view holds by row id is of it. The
+   * rows stay on show until its first snapshot.
+   */
+  forget(): void {
+    this.epochNo = undefined;
+    this.nextPlace = this.nextFolds = null;
+    this.sel = null;
+    this.folds = [];
+    this.layoutFolds();
+    this.allDirty = true;
+    this.emitUpdate();
+  }
+
   /** The selection in the rows of a new epoch. One given up since the marks were sent does not come back. */
   private takeSelection(sel: ViewPlace['sel'], fresh: boolean): void {
     const old = this.sel;

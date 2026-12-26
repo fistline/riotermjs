@@ -178,6 +178,8 @@ export interface RemoteHandle {
   marks(): ViewMarks | undefined;
   /** The VT's `place` message; see RemoteScreen.place. */
   place(place: ViewPlace): void;
+  /** The next snapshot is of another session (RemoteScreen.forget), which has said nothing about its colours yet. */
+  forget(): void;
   setAccessibility(on: boolean): void;
   /** Stop painting and decoding (hidden). */
   pause(): void;
@@ -197,6 +199,8 @@ function buttonOf(button: number): MouseButton | undefined {
 }
 
 const BUTTON_BIT = { left: 1, right: 2, middle: 4 };
+
+const NO_COLORS: ProgramColors = { type: 'colors', fg: null, bg: null, cursor: null, palette: {} };
 
 /** A drag held past the edge of the view scrolls: how often, and lines a second at the edge, per row past it, at most. */
 const EDGE_MS = 15;
@@ -305,7 +309,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     disposers.push(() => sub.dispose());
   }
   let hostTheme: Theme = options.theme ?? defaultTheme;
-  let programColors: ProgramColors = { type: 'colors', fg: null, bg: null, cursor: null, palette: {} };
+  let programColors: ProgramColors = NO_COLORS;
   /** What is drawn: the host's theme under the program's colours. */
   let theme = hostTheme;
 
@@ -864,6 +868,13 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     if (thumb) thumb.style.background = themeExtra(theme).scrollbarThumb;
   };
 
+  const setColors = (next: ProgramColors) => {
+    // It comes with every snapshot; drawing everything again is for a change.
+    if (JSON.stringify(next) === JSON.stringify(programColors)) return;
+    programColors = next;
+    applyTheme();
+  };
+
   if (owner && options.autoFocus !== false) textarea!.focus();
 
   return {
@@ -880,12 +891,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       hostTheme = next;
       applyTheme();
     },
-    setColors(next) {
-      // It comes with every snapshot; drawing everything again is for a change.
-      if (JSON.stringify(next) === JSON.stringify(programColors)) return;
-      programColors = next;
-      applyTheme();
-    },
+    setColors,
     setFont(font) {
       renderer.setFont(font);
       remeasured();
@@ -922,6 +928,10 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     restoreScroll: (s) => screen.restoreScroll(s),
     marks: () => screen.marks(),
     place: (p) => screen.place(p),
+    forget() {
+      screen.forget();
+      setColors(NO_COLORS);
+    },
     setAccessibility,
     pause,
     resume,
