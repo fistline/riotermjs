@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   CanvasRenderer,
+  DEFAULT_WORD_SEPARATORS,
   RemoteScreen,
   defaultTheme,
   mountRemote,
@@ -132,6 +133,30 @@ describe('per-view selection', () => {
     mouse('mousedown', 0, 6, { shiftKey: true });
     mouse('mouseup', 0, 6);
     expect(h.getSelection()).toBe('one two');
+  });
+
+  it('a word ends at a table’s lines, at < > | and full-width punctuation, and before the end of the sentence', () => {
+    const { h, mouse } = mount({ cols: 40 });
+    const word = (line: string, on: string, options = {}) => {
+      const widths = [...line].map((c) => (/[\u3000-\u30ff\uac00-\ud7a3\uff00-\uff60]/.test(c) ? 2 : 1));
+      h.setOptions(options);
+      h.apply(snapshot(0, [], { cols: 40, lines: [{ y: 0, id: 0, runs: [{ x: 0, text: line, widths }] }] }));
+      const col = widths.slice(0, [...line].indexOf(on)).reduce((a, b) => a + b, 0);
+      mouse('mousedown', 0, col, { detail: 2 });
+      mouse('mouseup', 0, col);
+      return h.getSelection();
+    };
+    expect(word('│name│size│', 'n')).toBe('name');
+    expect(word('│name│size│', 'n', { wordSeparators: ' ' })).toBe('name');
+    h.setOptions({ wordSeparators: DEFAULT_WORD_SEPARATORS });
+    expect(word('cat<in|wc>out', 'n')).toBe('in');
+    expect(word('「가나」다', '가')).toBe('가나');
+    expect(word('at a.ts:12:3: bad', 's')).toBe('a.ts:12:3');
+    expect(word('see foo.', 'f')).toBe('foo');
+    // On the full stop itself the person means it; `..` is a name.
+    expect(word('see foo.', '.')).toBe('foo.');
+    expect(word('cd ../.. now', '/')).toBe('../..');
+    expect(word('wait ... for', '.')).toBe('...');
   });
 
   it('a wide glyph is selected whole', () => {

@@ -78,7 +78,7 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   onFold?: (foldId: number, event: MouseEvent) => void;
   /** Copy when a mouse selection ends. Default false. */
   copyOnSelect?: boolean;
-  /** Word separators for double-click selection. */
+  /** Characters that end a word for double-click selection. Default: DEFAULT_WORD_SEPARATORS. */
   wordSeparators?: string;
   /** Right click selects the word under the pointer, unless it lands in the selection. Default false. */
   rightClickSelectsWord?: boolean;

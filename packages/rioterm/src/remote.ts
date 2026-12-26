@@ -265,8 +265,14 @@ export type SelectionKind = 'simple' | 'block' | 'word' | 'line';
 /** Characters of a fold's label that take two columns (Hangul, CJK, full-width). */
 const WIDE_LABEL = /[\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]/;
 
-/** xterm.js's default word separators. */
-export const DEFAULT_WORD_SEPARATORS = " ()[]{}',\"`";
+/**
+ * xterm.js's word separators, the shell's `<>|`, and the full-width punctuation and quotes. Not `:`: an address and
+ * `a.ts:12:3` are one word. Lines a program draws (tables, frames) separate words whatever a host sets.
+ */
+export const DEFAULT_WORD_SEPARATORS = " ()[]{}',\"`<>|、。，．：；！？（）［］｛｝「」『』【】〈〉《》〔〕“”‘’";
+const DRAWN_LINE = /[\u2500-\u259f]/;
+/** Belongs to the sentence when it ends a word. */
+const WORD_END = /^[:;,.]$/;
 
 // Scheme URLs. Trailing punctuation and unbalanced closers are trimmed after. CJK and full-width punctuation
 // (not the letters 々〆〇) is the sentence's, never the address's.
@@ -1193,7 +1199,7 @@ export class RemoteScreen implements RenderSource {
     if (((row.cells[c * CELL_WORDS] >>> 21) & 0b11) === WIDE_SPACER && c > 0) c--;
     const t = this.cellText(row, c);
     if (t === ' ' || t === '') return 0;
-    return this.separators.includes(t) ? 1 : 2;
+    return this.separators.includes(t) || DRAWN_LINE.test(t) ? 1 : 2;
   }
 
   /** Word (or blank run) at a position, following soft wraps both ways. */
@@ -1227,10 +1233,22 @@ export class RemoteScreen implements RenderSource {
       eid = nid;
       ec = nc;
     }
+    if (cls === 2) [eid, ec] = this.withoutSentence(at, [eid, ec]);
     // A wide lead at the end covers its spacer too.
     const er = this.rowsById.get(eid);
     if (er && ec + 1 < cols && ((er.cells[(ec + 1) * CELL_WORDS] >>> 21) & 0b11) === WIDE_SPACER) ec++;
     return [[sid, sc], [eid, ec]];
+  }
+
+  /** The end of a word before the punctuation after it, unless the pointer is on that. `..` is a name of its own. */
+  private withoutSentence(at: [number, number], end: [number, number]): [number, number] {
+    let [id, col] = end;
+    const text = () => this.cellText(this.rowsById.get(id)!, col);
+    while (WORD_END.test(text())) {
+      if (cmp([id, col], at) <= 0) return end;
+      if (--col < 0) [id, col] = [id - 1, this.options.cols - 1];
+    }
+    return text() === '/' ? end : [id, col];
   }
 
   /** The logical line (soft-wrapped rows joined) containing a row. */
