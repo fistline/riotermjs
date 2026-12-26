@@ -479,6 +479,7 @@ export class RemoteScreen implements RenderSource {
     }
     /** The VT followed this view's rows into the new epoch. */
     let placed = false;
+    const sameNumbers = frame.epoch === this.epochNo;
     if (frame.type === 'snapshot') {
       if (frame.cols !== this.options.cols || frame.rows !== this.options.rows) {
         this.allocate(frame.cols, frame.rows);
@@ -518,7 +519,7 @@ export class RemoteScreen implements RenderSource {
     this.oldest = frame.topId - frame.scrollbackLen;
     // The program threw the history away (CSI 3 J) and draws anew: a reader of it is at the bottom now. Where only the
     // oldest rows went, the reader stays at the first of those that are left.
-    if (this.oldest >= this.liveTop && this.anchorTop < this.oldest) this.follow = true;
+    if (sameNumbers && this.oldest >= this.liveTop && this.anchorTop < this.oldest) this.follow = true;
     const prevView = this.viewTop();
     const liveMoved = this.liveTop !== frame.topId;
     this.liveTop = frame.topId;

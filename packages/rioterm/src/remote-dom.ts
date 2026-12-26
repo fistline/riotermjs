@@ -969,10 +969,12 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     marks: () => screen.marks(),
     place: (p) => screen.place(p),
     forget() {
-      // A drag was over the rows of the session before.
+      // A drag was over the rows of the session before, a press for its program.
       heldAgain();
       stopEdge();
       selecting = false;
+      pressed = null;
+      programPress = false;
       pending = null;
       screen.forget();
       setColors(NO_COLORS);

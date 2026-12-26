@@ -314,6 +314,14 @@ describe('a drag', () => {
     vi.advanceTimersByTime(200);
     mouse('mouseup', 1, 2);
     expect(sent.flatMap((e) => (e.type === 'mouse' ? [[e.action.kind, e.button, e.row]] : []))).toEqual([['press', 'left', 0], ['release', 'left', 1]]);
+    // What was pressed in the program of another session is not let go in this one's.
+    mouse('mousedown', 0, 0);
+    const before = sent.length;
+    h.forget();
+    h.apply(snapshot(0, ['hello world', '', '', ''], { modes: modes({ mouse: 'drag' }), epoch: 1 }));
+    mouse('mousemove', 1, 4);
+    mouse('mouseup', 1, 4);
+    expect(sent).toHaveLength(before);
   });
 
   it('Ctrl+click on a Mac is a right click, except for a program with the mouse and for links on Ctrl', () => {
