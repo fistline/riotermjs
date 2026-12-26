@@ -247,4 +247,105 @@ describe('link detection', () => {
     expect(s.linkAt(3, 2)).toBeUndefined();
   });
 
+  /** `text` over as many wrapped rows as it takes, from row 0; the live screen is `ROWS` high. */
+  const wrapped = (s: RemoteScreen, text: string, live = ROWS) => {
+    const rows = Array.from({ length: Math.ceil(text.length / COLS) }, (_, i) => text.slice(i * COLS, (i + 1) * COLS));
+    const lines = rows.map((r, i) => lineAt(i, i, r, i < rows.length - 1));
+    const top = rows.length - live;
+    s.apply(snapshot(top, [], { rows: live, lines: lines.slice(top).map((l, y) => ({ ...l, y })) }));
+    s.apply(wireFrame('rows', { lines: lines.slice(0, top) }));
+    s.scrollLines(top);
+    return rows.length;
+  };
+
+  it('a long address is whole from each of its rows, or no link where a row of it is missing', () => {
+    const uri = `https://e.org/${'a'.repeat(1000)}`;
+    const s = new RemoteScreen(COLS, ROWS, { overscan: 1000 });
+    const rows = wrapped(s, `x ${uri} y`);
+    expect(rows).toBeGreaterThan(50);
+    expect([s.linkAt(0, 5)?.uri, s.linkAt(3, 5)?.uri]).toEqual([uri, uri]);
+    s.scrollToBottom();
+    expect(s.linkAt(1, 5)?.uri).toBe(uri);
+
+    const part = new RemoteScreen(COLS, ROWS);
+    part.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13']));
+    part.scrollLines(5);
+    const held = [lineAt(5, 0, 'see https://e.org/a ', false), lineAt(6, 0, 'go https://e.org/bcd', true)];
+    part.apply(wireFrame('rows', { lines: held }));
+    expect(part.linkAt(0, 6)?.uri).toBe('https://e.org/a');
+    expect(part.linkAt(1, 6)).toBeUndefined();
+    part.apply(wireFrame('rows', { lines: [lineAt(7, 0, 'ef and more')] }));
+    expect(part.linkAt(1, 6)?.uri).toBe('https://e.org/bcdef');
+  });
+
+  it('an address longer than what is read is no link, and neither is the end of one', () => {
+    const s = new RemoteScreen(COLS, ROWS, { overscan: 4000 });
+    wrapped(s, `https://e.org/?u=https://b.org/${'a'.repeat(40_000)} https://c.org/x`);
+    expect(s.linkAt(0, 5)).toBeUndefined();
+    s.scrollToBottom();
+    expect(s.linkAt(1, 5)).toBeUndefined();
+    expect(s.linkAt(3, 5)?.uri).toBe('https://c.org/x');
+    // An address inside one whose start is too far up is not what the person sees.
+    const inner = new RemoteScreen(COLS, ROWS, { overscan: 4000 });
+    wrapped(inner, `https://e.org/${'a'.repeat(40_000)}?u=https://b.org/xyz and https://c.org/x`);
+    inner.scrollToBottom();
+    const uris = [0, 1, 2, 3].flatMap((l) => Array.from({ length: COLS }, (_, c) => inner.linkAt(l, c)?.uri));
+    expect(new Set(uris)).toEqual(new Set([undefined, 'https://c.org/x']));
+  });
+
+  it('a host’s link that ends where the text is cut is no link', () => {
+    const s = new RemoteScreen(COLS, ROWS, {
+      findLink: (t) => ({ uri: t.trim(), start: t.length - t.trimStart().length, end: t.trimEnd().length }),
+    });
+    s.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13']));
+    s.scrollLines(5);
+    // Row 6 goes on in row 7, which is not held yet.
+    s.apply(wireFrame('rows', { lines: [lineAt(5, 0, 'src/a.ts'), lineAt(6, 0, 'src/very/long/name/o', true)] }));
+    expect(s.linkAt(0, 2)).toMatchObject({ kind: 'host', uri: 'src/a.ts' });
+    expect(s.linkAt(1, 2)).toBeUndefined();
+    s.apply(wireFrame('rows', { lines: [lineAt(7, 0, 'f.ts')] }));
+    expect(s.linkAt(1, 2)?.uri).toBe('src/very/long/name/of.ts');
+  });
+
+  it('the text of a program’s link is read over as many rows', () => {
+    const s = new RemoteScreen(COLS, ROWS, { overscan: 1000 });
+    const lines = Array.from({ length: 30 }, (_, i) => ({
+      y: i, id: i, wrapped: i < 29, runs: [{ x: 0, text: String(i % 10).repeat(COLS), link: 1 }],
+    }));
+    s.apply(snapshot(0, [], { rows: 30, lines, links: [{ id: 1, uri: 'https://e.org' }] }));
+    expect(s.linkAt(29, 3)?.text).toHaveLength(30 * COLS);
+    expect(s.linkAt(0, 3)?.text).toHaveLength(30 * COLS);
+  });
+
+  it('joinFullRows: an address that fills its row goes on in the next, and says so', () => {
+    let tmux = false;
+    const s = new RemoteScreen(COLS, 8, { joinFullRows: () => tmux });
+    const show = (...rows: string[]) => s.apply(snapshot(0, rows, { rows: 8, seq: 1 }));
+    show('see https://e.org/ab', 'cdefghijklmnopqrstuv', 'wx/y. And more', 'https://e.org/a/b/cd', 'https://e.org/other/', '', 'https://e.org/abcdef', '한글');
+    expect(s.linkAt(0, 6)).toMatchObject({ uri: 'https://e.org/ab' });
+    expect(s.linkAt(0, 6)?.joined).toBeUndefined();
+    expect(s.linkAt(1, 6)).toBeUndefined();
+    tmux = true;
+    const uri = 'https://e.org/abcdefghijklmnopqrstuvwx/y';
+    for (const [line, col] of [[0, 6], [1, 6], [2, 0]]) {
+      expect(s.linkAt(line, col)).toMatchObject({ uri, text: uri, joined: true, line: 0, startCol: 4, endLine: 2, endCol: 3 });
+    }
+    expect(s.linkAt(2, 8)).toBeUndefined();
+    // Another address, and text that starts after a blank row, are not the rest of one.
+    expect(s.linkAt(3, 3)).toMatchObject({ uri: 'https://e.org/a/b/cd' });
+    expect(s.linkAt(3, 3)?.joined).toBeUndefined();
+    expect(s.linkAt(4, 3)).toMatchObject({ uri: 'https://e.org/other/' });
+    // The last address takes in Hangul, as one the program wrapped would.
+    expect(s.linkAt(6, 3)).toMatchObject({ uri: 'https://e.org/abcdef한글', joined: true });
+
+    // The next row is not held yet: whether the address goes on there is not known.
+    const part = new RemoteScreen(COLS, ROWS, { joinFullRows: () => true });
+    part.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13']));
+    part.scrollLines(4);
+    part.apply(wireFrame('rows', { lines: [lineAt(6, 0, 'https://e.org/abcdef')] }));
+    expect(part.linkAt(0, 3)).toBeUndefined();
+    part.apply(wireFrame('rows', { lines: [lineAt(7, 0, 'gh and more')] }));
+    expect(part.linkAt(0, 3)?.uri).toBe('https://e.org/abcdefgh');
+  });
+
 });

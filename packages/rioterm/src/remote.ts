@@ -180,6 +180,11 @@ export interface LinkHit {
    * OSC 8 target freely, so the text may show a different place.
    */
   text: string;
+  /**
+   * The address goes on in rows that do not wrap into each other (`joinFullRows`): put together from what the screen
+   * shows, not known. A host shows `uri` before it opens it.
+   */
+  joined?: boolean;
 }
 
 /**
@@ -206,12 +211,22 @@ interface FoldSpan {
   row: Row;
 }
 
-/** A line as it was before it wrapped, and the addresses in it. */
+/** A line as it was before it wrapped. */
 interface LogicalLine {
   text: string;
   /** The cell of every UTF-16 unit of `text`: row id and column. */
   pos: Array<[number, number]>;
-  hits: Array<{ start: [number, number]; end: [number, number]; uri: string }>;
+  /** First and last row. */
+  rows: [number, number];
+  /** It goes on above or below: further than this view reads, or in a row it does not hold. */
+  cut: [above: boolean, below: boolean];
+}
+
+interface UrlHit {
+  start: [number, number];
+  end: [number, number];
+  uri: string;
+  joined?: boolean;
 }
 
 /** Where this view looks; restore it with restoreScroll(). */
@@ -258,6 +273,11 @@ export const DEFAULT_WORD_SEPARATORS = " ()[]{}',\"`";
 const URL_RE =
   /\b(?:https?|ftp|file):\/\/[^\s<>"'`\u0000\u2018-\u201f\u2026\u3001-\u3004\u3008-\u3020\u3030\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
 const TRAILING = /[.,;:!?]+$/;
+/** What an address goes on with at the start of the next row, and one starting there instead. */
+const URL_REST = new RegExp(`^${URL_RE.source.slice(URL_RE.source.lastIndexOf('['))}`);
+const URL_START = /^(?:https?|ftp|file):\/\//;
+/** Characters read to each side for a link. A longer line has none where it is cut: part of an address is another one. */
+const LINK_CHARS = 16_384;
 /**
  * A Korean particle written onto an address (`https://x.y/490)의`): the Hangul at its end, right after a Latin
  * letter, a digit or a closer. After `/`, `=` or `-` Hangul is the address's own (`…/wiki/한국`), and so is a word
@@ -281,6 +301,11 @@ export interface RemoteScreenOptions {
   wordSeparators?: string;
   /** Detect plain-text URLs for hover/activation (OSC 8 links always work). Default true. */
   detectUrls?: boolean;
+  /**
+   * An address that fills its row to the last column goes on in the next one, though the program did not wrap it: for
+   * a screen whose program wraps its rows itself (tmux). Asked at every look. LinkHit.joined says where it was done.
+   */
+  joinFullRows?: () => boolean;
   /**
    * A link only the host can tell (a file that exists), asked where the program and `detectUrls` have none: the
    * unwrapped line and a place in it. `end` is excluded. Asked again at every look while the modifier is held, so it
@@ -331,6 +356,7 @@ export class RemoteScreen implements RenderSource {
   private separators: string;
   private detectUrls: boolean;
   private findLink: RemoteScreenOptions['findLink'];
+  private joinFullRows: RemoteScreenOptions['joinFullRows'];
   private paused = false;
   private stale = false;
   private matches: SearchMatch[] = [];
@@ -347,7 +373,8 @@ export class RemoteScreen implements RenderSource {
   private spans: FoldSpan[] = [];
   /** Bumped on every row store; URL detection caches by it. */
   private gen = 0;
-  private urlCache = new Map<number, LogicalLine & { gen: number }>();
+  /** Per row looked at. */
+  private urlCache = new Map<number, { gen: number; join: boolean; line: LogicalLine; hits: UrlHit[] }>();
 
   constructor(cols = 80, rows = 24, options: RemoteScreenOptions = {}) {
     this.options = { cols, rows, cellWidth: 9, cellHeight: 18 };
@@ -358,6 +385,7 @@ export class RemoteScreen implements RenderSource {
     this.separators = options.wordSeparators ?? DEFAULT_WORD_SEPARATORS;
     this.detectUrls = options.detectUrls ?? true;
     this.findLink = options.findLink;
+    this.joinFullRows = options.joinFullRows;
   }
 
   /** Characters that end a word for double-click / right-click selection. */
@@ -1297,8 +1325,7 @@ export class RemoteScreen implements RenderSource {
       };
     }
     if (!this.detectUrls && !this.findLink) return undefined;
-    const [[startId]] = this.lineBounds(id);
-    const { text, pos, hits } = this.logicalLine(startId);
+    const { line: { text, pos, cut }, hits } = this.lineLinks(id);
     const at: [number, number] = [id, col];
     const found = (kind: 'url' | 'host', uri: string, start: [number, number], end: [number, number], shown: string): LinkHit => ({
       uri,
@@ -1310,12 +1337,13 @@ export class RemoteScreen implements RenderSource {
       text: shown,
     });
     const hit = this.detectUrls && hits.find((h) => cmp(at, h.start) >= 0 && cmp(at, h.end) <= 0);
-    if (hit) return found('url', hit.uri, hit.start, hit.end, hit.uri);
+    if (hit) return { ...found('url', hit.uri, hit.start, hit.end, hit.uri), ...(hit.joined ? { joined: true } : {}) };
     // The second cell of a wide character is its first one's.
     let index = pos.findIndex((p) => cmp(p, at) > 0);
     index = index === -1 ? pos.length - 1 : index - 1;
     const own = index < 0 ? undefined : this.findLink?.(text, index);
     if (!own || own.start > index || own.end <= index || own.start < 0 || own.end > pos.length) return undefined;
+    if ((own.start === 0 && cut[0]) || (own.end === pos.length && cut[1])) return undefined;
     return found('host', own.uri, pos[own.start], pos[own.end - 1], text.slice(own.start, own.end));
   }
 
@@ -1330,7 +1358,7 @@ export class RemoteScreen implements RenderSource {
     let text = this.rowText(this.rowsById.get(id)!, seg.start, seg.end, false);
     // Backwards: the previous row wraps into this one and its link reaches its last column.
     let first = seg;
-    for (let prev = id - 1, n = 0; first.start === 0 && n < 16; prev--, n++) {
+    for (let prev = id - 1; first.start === 0 && text.length < LINK_CHARS; prev--) {
       const row = this.rowsById.get(prev);
       const l = row?.wrapped ? at(prev, (x) => x.end >= cols - 1) : undefined;
       if (!row || !l) break;
@@ -1339,7 +1367,7 @@ export class RemoteScreen implements RenderSource {
     }
     // Forwards: this row wraps and the next row's link starts at column 0.
     let last = seg;
-    for (let next = id, n = 0; last.end >= cols - 1 && n < 16; next++, n++) {
+    for (let next = id; last.end >= cols - 1 && text.length < 2 * LINK_CHARS; next++) {
       if (!this.rowsById.get(next)?.wrapped) break;
       const row = this.rowsById.get(next + 1);
       const l = row ? at(next + 1, (x) => x.start === 0) : undefined;
@@ -1350,42 +1378,100 @@ export class RemoteScreen implements RenderSource {
     return text.replace(/ +$/, '');
   }
 
-  /** The logical line starting at `startId` and its URLs, cached until any row changes. */
-  private logicalLine(startId: number): LogicalLine {
-    const cached = this.urlCache.get(startId);
-    if (cached && cached.gen === this.gen) return cached;
+  /** A row's logical line and the addresses that reach into it, cached until any row changes. */
+  private lineLinks(id: number): { line: LogicalLine; hits: UrlHit[] } {
+    const join = this.detectUrls && !!this.joinFullRows?.();
+    const cached = this.urlCache.get(id);
+    if (cached && cached.gen === this.gen && cached.join === join) return cached;
     if (this.urlCache.size > 256) this.urlCache.clear();
+    const line = this.logicalLine(id);
+    const entry = { gen: this.gen, join, line, hits: this.detectUrls ? this.urlsOf(line, join) : [] };
+    this.urlCache.set(id, entry);
+    return entry;
+  }
+
+  /** The soft-wrapped rows around a row, as one line. */
+  private logicalLine(id: number): LogicalLine {
     const cols = this.options.cols;
+    const reach = Math.ceil(LINK_CHARS / cols);
+    let first = id;
+    while (id - first < reach && this.rowsById.get(first - 1)?.wrapped) first--;
+    const cutAbove = !!this.rowsById.get(first - 1)?.wrapped;
     let text = '';
-    const pos: Array<[number, number]> = [];
-    for (let id = startId; ; id++) {
-      const row = this.rowsById.get(id);
-      if (!row) break;
-      const end = row.wrapped ? cols - this.wrapGap(id) : cols;
+    const pos: LogicalLine['pos'] = [];
+    let last = first;
+    let cutBelow = false;
+    for (; ; last++) {
+      const row = this.rowsById.get(last)!;
+      const end = row.wrapped ? cols - this.wrapGap(last) : cols;
       for (let col = 0; col < end; col++) {
         const t = this.cellText(row, col);
-        for (let k = 0; k < t.length; k++) pos.push([id, col]);
+        for (let k = 0; k < t.length; k++) pos.push([last, col]);
         text += t;
       }
-      if (!row.wrapped || id - startId > 16) break;
+      if (!row.wrapped) break;
+      cutBelow = last - id >= reach || !this.rowsById.has(last + 1);
+      if (cutBelow) break;
     }
-    const hits: LogicalLine['hits'] = [];
-    for (const m of text.matchAll(URL_RE)) {
-      let uri = m[0].replace(TRAILING, '').replace(PARTICLE, '$1').replace(TRAILING, '');
+    return { text, pos, rows: [first, last], cut: [cutAbove, cutBelow] };
+  }
+
+  private urlsOf(line: LogicalLine, join: boolean): UrlHit[] {
+    const own = this.matchUrls(line, join);
+    if (!join) return own;
+    // Its first characters may belong to an address that starts further up.
+    let top = line;
+    for (let read = 0; read < LINK_CHARS; read += top.text.length) {
+      if ((top !== line && /\s/.test(top.text)) || !URL_REST.test(top.text) || URL_START.test(top.text)) break;
+      if (!this.rowsById.has(top.rows[0] - 1)) break;
+      const above = this.logicalLine(top.rows[0] - 1);
+      if (/\s$/.test(above.text)) break;
+      top = above;
+    }
+    const over = top === line ? undefined : this.matchUrls(top, true).at(-1);
+    if (!over || cmp(over.end, line.pos[0]) < 0) return own;
+    return [over, ...own.filter((h) => cmp(h.start, over.end) > 0)];
+  }
+
+  /** The addresses that start in a line. With `join` one that fills it goes on in the rows below. */
+  private matchUrls(line: LogicalLine, join: boolean): UrlHit[] {
+    const hits: UrlHit[] = [];
+    for (const m of line.text.matchAll(URL_RE)) {
+      let raw = m[0];
+      const from = m.index!;
+      if (line.cut[0] && !/\s/.test(line.text.slice(0, from))) continue;
+      const pos = line.pos.slice(from, from + raw.length);
+      let end = line;
+      let full = from + raw.length === line.text.length;
+      while (join && full && !end.cut[1] && raw.length <= LINK_CHARS) {
+        const id = end.rows[1] + 1;
+        if (id >= this.liveTop + this.options.rows) break;
+        if (!this.rowsById.has(id)) {
+          end = { ...end, cut: [false, true] };
+          break;
+        }
+        const next = this.logicalLine(id);
+        const rest = URL_START.test(next.text) ? undefined : URL_REST.exec(next.text)?.[0];
+        if (!rest) break;
+        raw += rest;
+        pos.push(...next.pos.slice(0, rest.length));
+        end = next;
+        full = rest.length === next.text.length;
+      }
+      // Part of an address is another address: none is better.
+      if ((full && end.cut[1]) || raw.length > LINK_CHARS) continue;
+      let uri = raw.replace(TRAILING, '').replace(PARTICLE, '$1').replace(TRAILING, '');
       // Drop closers that do not close anything inside the URL: "(see https://x.y/a)".
       for (const [open, close] of [['(', ')'], ['[', ']'], ['{', '}']]) {
         while (uri.endsWith(close) && uri.split(open).length < uri.split(close).length) {
           uri = uri.slice(0, -1).replace(TRAILING, '');
         }
       }
-      const s = m.index!;
-      const e = s + uri.length - 1;
-      if (e <= s + 8) continue;
-      hits.push({ start: pos[s], end: pos[e], uri });
+      if (uri.length <= 9) continue;
+      const last = pos[uri.length - 1];
+      hits.push({ start: pos[0], end: last, uri, ...(last[0] > line.rows[1] ? { joined: true } : {}) });
     }
-    const line = { gen: this.gen, text, pos, hits };
-    this.urlCache.set(startId, line);
-    return line;
+    return hits;
   }
 
   cursorPosition(): { line: number; col: number; visible: boolean } {

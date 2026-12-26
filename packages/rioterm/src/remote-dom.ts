@@ -53,13 +53,19 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   /**
    * Link activation (OSC 8 or detected URL). Without it, links are not interactive.
    * `text` is what the user saw as the link (LinkHit.text) — compare it with `uri`
-   * before opening an OSC 8 link whose text shows another place.
+   * before opening an OSC 8 link whose text shows another place. `joined`: the address was put together from rows
+   * that do not wrap into each other (joinFullRows): show it before opening it.
    */
-  onLink?: (uri: string, info: { kind: LinkHit['kind']; text: string; event: MouseEvent }) => void;
+  onLink?: (uri: string, info: { kind: LinkHit['kind']; text: string; joined?: boolean; event: MouseEvent }) => void;
   /** Modifier that arms link hover/activation. 'mod' = Cmd on macOS, Ctrl elsewhere. Default 'none'. */
   linkModifier?: LinkModifier;
   /** Detect plain-text URLs. Default true. */
   detectUrls?: boolean;
+  /**
+   * An address that fills its row to the last column goes on in the next one: for a program that wraps its rows
+   * itself (a tmux pane). Asked at every look. Default: never.
+   */
+  joinFullRows?: () => boolean;
   /**
    * A link only the host can tell (a file that exists), asked where the program and `detectUrls` have none: the
    * unwrapped line and a place in it. `end` is excluded. Asked again at every look while the modifier is held, so it
@@ -239,6 +245,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     wordSeparators: options.wordSeparators,
     detectUrls: options.detectUrls,
     findLink: options.findLink,
+    joinFullRows: options.joinFullRows,
   });
   const renderer = new CanvasRenderer(screen, options);
   const disposers: Array<() => void> = [];
@@ -523,7 +530,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
         return;
       }
       const link = options.onLink && modifierHeld(e, linkModifier()) ? screen.linkAt(row, col) : undefined;
-      if (link) options.onLink!(link.uri, { kind: link.kind, text: link.text, event: e });
+      if (link) options.onLink!(link.uri, { kind: link.kind, text: link.text, ...(link.joined ? { joined: true } : {}), event: e });
       return;
     }
     if (options.copyOnSelect) copy();

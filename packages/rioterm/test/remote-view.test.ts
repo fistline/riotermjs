@@ -246,6 +246,18 @@ describe('links', () => {
     expect(hover()).toMatchObject({ line: 2, startCol: 0 });
   });
 
+  it('tells the host that it put an address together itself', () => {
+    const opened: unknown[] = [];
+    const { h, mouse } = mount({ joinFullRows: () => true, onLink: (uri, { event: _, ...info }) => opened.push([uri, info]) });
+    h.apply(snapshot(0, ['https://e.org/abcdef', 'gh', '', 'https://e.org/x']));
+    for (const line of [1, 3]) {
+      mouse('mousedown', line, 0);
+      mouse('mouseup', line, 0);
+    }
+    const [whole, plain] = ['https://e.org/abcdefgh', 'https://e.org/x'];
+    expect(opened).toEqual([[whole, { kind: 'url', text: whole, joined: true }], [plain, { kind: 'url', text: plain }]]);
+  });
+
   it('an address ends where the sentence around it goes on', () => {
     const { h } = mount({ cols: 60 });
     const at = (line: string) => {
