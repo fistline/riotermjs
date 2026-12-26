@@ -224,6 +224,27 @@ export interface ScrollState {
   epoch: number;
 }
 
+/**
+ * What a view looks at, for the VT to follow through a new width: sent with the resize, it comes back as a
+ * {@link ViewPlace} in the new row ids.
+ */
+export interface ViewMarks {
+  /** Epoch the row ids belong to. */
+  epoch: number;
+  /** First row shown; null: the view follows the live bottom. */
+  topRowId: number | null;
+  /** The selection; its end is inclusive. */
+  sel?: { start: RowPos; end: RowPos; block: boolean };
+}
+
+/** VT -> view, ahead of the snapshot of `epoch`: where the marks are now. null: the bottom, no selection. */
+export interface ViewPlace {
+  type: 'place';
+  epoch: number;
+  topRowId: number | null;
+  sel: { start: RowPos; end: RowPos; block: boolean } | null;
+}
+
 export type SelectionKind = 'simple' | 'block' | 'word' | 'line';
 
 /** Characters of a fold's label that take two columns (Hangul, CJK, full-width). */
@@ -318,6 +339,8 @@ export class RemoteScreen implements RenderSource {
   private folds: Fold[] = [];
   /** Folds that arrived ahead of the snapshot of their epoch. */
   private nextFolds: { epoch: number; folds: Fold[] } | null = null;
+  /** Where this view is in the epoch of the next snapshot. */
+  private nextPlace: ViewPlace | null = null;
   /** Folds a search hit opened in this view only, until the search ends. */
   private searchOpened = new Set<number>();
   /** Collapsed folds, in row order. */
@@ -389,6 +412,8 @@ export class RemoteScreen implements RenderSource {
       this.stale = true;
       return false;
     }
+    /** The VT followed this view's rows into the new epoch. */
+    let placed = false;
     if (frame.type === 'snapshot') {
       if (frame.cols !== this.options.cols || frame.rows !== this.options.rows) {
         this.allocate(frame.cols, frame.rows);
@@ -396,9 +421,13 @@ export class RemoteScreen implements RenderSource {
       if (frame.epoch !== this.epochNo) {
         // Rows were renumbered (reflow, alternate screen, clear): anything
         // held by row id points at other text now.
+        const place = this.nextPlace?.epoch === frame.epoch ? this.nextPlace : null;
+        this.nextPlace = null;
+        this.takeSelection(place?.sel ?? null, this.epochNo === undefined);
         this.epochNo = frame.epoch;
-        this.sel = null;
-        this.follow = true;
+        placed = !!place && place.topRowId !== null;
+        this.follow = !placed;
+        this.anchorTop = place?.topRowId ?? 0;
         this.matches = [];
         this.activeMatch = -1;
         this.decoByRow.clear();
@@ -430,9 +459,11 @@ export class RemoteScreen implements RenderSource {
       this.altScreen = frame.altScreen;
       this.rowsById.clear();
       this.requested.clear();
-      this.follow = true;
+      if (!placed) this.follow = true;
       this.allDirty = true;
     }
+    // A taller screen takes rows back from the scrollback: a reader of those is at the bottom now.
+    if (frame.type === 'snapshot' && this.anchorTop >= this.liveTop) this.follow = true;
     this.modes = frame.modes;
     // Rows leaving the live screen join the fold they belong to.
     if (frame.type === 'snapshot' || (liveMoved && this.folds.length > 0)) this.layoutFolds();
@@ -478,6 +509,40 @@ export class RemoteScreen implements RenderSource {
       this.protocolErrors++;
       return undefined;
     }
+  }
+
+  /** What this view looks at, to send along with a resize; undefined before the first snapshot. */
+  marks(): ViewMarks | undefined {
+    if (this.epochNo === undefined) return undefined;
+    const range = this.selectionRange();
+    return {
+      epoch: this.epochNo,
+      topRowId: this.following ? null : this.viewTop(),
+      ...(range ? { sel: { start: range.start, end: range.end, block: !!range.block } } : {}),
+    };
+  }
+
+  /**
+   * Where the VT put this view's marks. It belongs to the snapshot of its epoch, which follows it; for the epoch this
+   * view already has, its own place is the newer one.
+   */
+  place(place: ViewPlace): void {
+    if (place.epoch !== this.epochNo) this.nextPlace = place;
+  }
+
+  /** The selection in the rows of a new epoch. One given up since the marks were sent does not come back. */
+  private takeSelection(sel: ViewPlace['sel'], fresh: boolean): void {
+    const old = this.sel;
+    this.sel = null;
+    if (!sel || (!old && !fresh)) return;
+    const start: [number, number] = [sel.start.rowId, sel.start.col];
+    const end: [number, number] = [sel.end.rowId, sel.end.col];
+    const back = !!old && cmp(old.head, old.anchor) < 0;
+    // A block goes up or down and left or right on its own: any corner may be the one that stays.
+    const left = sel.block ? !!old && old.head[1] < old.anchor[1] : back;
+    const [first, last] = [back ? end : start, back ? start : end];
+    const [near, far] = [left ? end : start, left ? start : end];
+    this.sel = { anchor: [first[0], near[1]], head: [last[0], far[1]], kind: sel.block ? 'block' : 'simple' };
   }
 
   /** Epoch of the rows this view holds (-1 before the first snapshot). */

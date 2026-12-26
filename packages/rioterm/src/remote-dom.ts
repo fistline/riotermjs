@@ -25,6 +25,8 @@ import {
   type RowRange,
   type ScrollState,
   type SearchMatch,
+  type ViewMarks,
+  type ViewPlace,
   type WireData,
   type WireInput,
 } from './remote.js';
@@ -163,6 +165,10 @@ export interface RemoteHandle {
   scrollToRow(rowId: number, align?: 'top' | 'center' | 'nearest'): void;
   scrollState(): ScrollState;
   restoreScroll(state: ScrollState): void;
+  /** What the view looks at, to send along with a resize (onResize); undefined before the first snapshot. */
+  marks(): ViewMarks | undefined;
+  /** The VT's `place` message; see RemoteScreen.place. */
+  place(place: ViewPlace): void;
   setAccessibility(on: boolean): void;
   /** Stop painting and decoding (hidden). */
   pause(): void;
@@ -798,6 +804,8 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     scrollToRow: (id, align) => screen.scrollToRow(id, align),
     scrollState: () => screen.scrollState(),
     restoreScroll: (s) => screen.restoreScroll(s),
+    marks: () => screen.marks(),
+    place: (p) => screen.place(p),
     setAccessibility,
     pause,
     resume,

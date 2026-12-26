@@ -127,6 +127,84 @@ describe('epochs and row marks', () => {
     expect(s.textRow(0)).toBe('x');
   });
 
+  it('a new size in the same epoch keeps what the reader looks at; rows back on the screen are its bottom', () => {
+    const s = new RemoteScreen(COLS, ROWS, { overscan: 0 });
+    s.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13']));
+    s.scrollLines(3);
+    s.selectionBegin(0, 1);
+    s.selectionUpdate(1, 1);
+    s.setSearchMatches([{ startRowId: 8, startCol: 0, endRowId: 8, endCol: 1 }]);
+    s.setFolds(0, [{ id: 1, start: 2, end: 5, label: '> 4 lines', collapsed: true }]);
+    s.resize(COLS, 5);
+    expect(s.marks()).toEqual({ epoch: 0, topRowId: 7, sel: { start: { rowId: 7, col: 1 }, end: { rowId: 8, col: 1 }, block: false } });
+    s.apply(snapshot(9, ['r9', 'r10', 'r11', 'r12', 'r13'], { seq: 5, rows: 5 }));
+    expect([s.rowIdAt(0), s.following]).toEqual([7, false]);
+    expect(s.selectionRange()).toMatchObject({ start: { rowId: 7, col: 1 }, end: { rowId: 8, col: 1 } });
+    expect(s.decorations(1)).toHaveLength(1);
+    expect(s.scrollLinesRange().history).toBe(6);
+    // Two rows taller: what was read is the top of the live screen, so the next output is followed.
+    s.apply(snapshot(7, ['r7', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13'], { seq: 6, rows: 7 }));
+    expect([s.rowIdAt(0), s.following]).toEqual([7, true]);
+  });
+
+  it('a place waits for the snapshot of its epoch, and puts the view and the selection there', () => {
+    const s = new RemoteScreen(COLS, ROWS, { overscan: 0 });
+    expect(s.marks()).toBeUndefined();
+    s.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13']));
+    expect(s.marks()).toEqual({ epoch: 0, topRowId: null });
+    s.scrollLines(3);
+    // Selected upwards: the end that moves is the first one.
+    s.selectionBegin(2, 3);
+    s.selectionUpdate(0, 1);
+    const sel = { start: { rowId: 14, col: 1 }, end: { rowId: 19, col: 3 }, block: false };
+    s.place({ type: 'place', epoch: 1, topRowId: 14, sel });
+    expect(s.rowIdAt(0)).toBe(7);
+    s.apply(snapshot(20, ['x', '', '', ''], { seq: 6, epoch: 1, cols: 10 }));
+    expect([s.rowIdAt(0), s.following]).toEqual([14, false]);
+    expect(s.selectionRange()).toEqual(sel);
+    s.selectionExtend(1, 0);
+    expect(s.selectionRange()).toMatchObject({ start: { rowId: 15, col: 0 }, end: { rowId: 19, col: 3 } });
+
+    // One for the epoch it already has is older than what the reader did since.
+    s.scrollLines(1);
+    s.place({ type: 'place', epoch: 1, topRowId: 2, sel: null });
+    s.apply(snapshot(20, ['x', '', '', ''], { seq: 7, epoch: 1, cols: 10 }));
+    expect([s.rowIdAt(0), s.hasSelection()]).toEqual([13, true]);
+    // One for another epoch than the snapshot's is no place in it.
+    s.place({ type: 'place', epoch: 2, topRowId: 5, sel });
+    s.apply(snapshot(20, ['x', '', '', ''], { seq: 8, epoch: 3, cols: 10 }));
+    expect([s.following, s.hasSelection()]).toEqual([true, false]);
+    // A selection given up meanwhile stays given up; a view that opens anew gets its own back.
+    s.place({ type: 'place', epoch: 4, topRowId: null, sel });
+    s.apply(snapshot(20, ['x', '', '', ''], { seq: 9, epoch: 4 }));
+    expect(s.hasSelection()).toBe(false);
+    const anew = new RemoteScreen(COLS, ROWS, { overscan: 0 });
+    anew.place({ type: 'place', epoch: 4, topRowId: 3, sel });
+    anew.apply(snapshot(20, ['x', '', '', ''], { epoch: 4 }));
+    expect([anew.rowIdAt(0), anew.hasSelection()]).toEqual([3, true]);
+    // A full-screen program that ends in a narrower window: the reader's place, not the bottom.
+    anew.apply(snapshot(0, ['alt', '', '', ''], { seq: 2, epoch: 5, altScreen: true }));
+    anew.place({ type: 'place', epoch: 6, topRowId: 7, sel: null });
+    anew.apply(snapshot(20, ['x', '', '', ''], { seq: 3, epoch: 6, cols: 10 }));
+    expect([anew.rowIdAt(0), anew.following]).toEqual([7, false]);
+  });
+
+  it('a block selection goes on from the corner it started at', () => {
+    const rows = ['abcdefgh', 'ABCDEFGH', '01234567', ''];
+    // Down to the left, and up to the right.
+    for (const [[l0, c0], [l1, c1]] of [[[0, 6], [2, 2]], [[2, 2], [0, 6]]]) {
+      const s = new RemoteScreen(COLS, ROWS);
+      s.apply(snapshot(0, rows));
+      s.selectionBegin(l0, c0, 'block');
+      s.selectionUpdate(l1, c1);
+      s.place({ type: 'place', epoch: 1, topRowId: null, sel: s.marks()!.sel! });
+      s.apply(snapshot(0, rows, { seq: 2, epoch: 1, cols: 19 }));
+      expect(s.getSelection()).toBe('cdefg\nCDEFG\n23456');
+      s.selectionUpdate(1, c1);
+      expect(s.selectionRange()).toMatchObject({ start: { rowId: Math.min(l0, 1), col: 2 }, end: { rowId: Math.max(l0, 1), col: 6 } });
+    }
+  });
+
   it('keeps the OSC 133 mark per row, also for history rows', () => {
     const s = new RemoteScreen(COLS, ROWS);
     expect(s.epoch).toBe(-1);
