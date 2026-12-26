@@ -147,6 +147,17 @@ describe('epochs and row marks', () => {
     expect([s.rowIdAt(0), s.following]).toEqual([7, true]);
   });
 
+  it('a reader of a history that is thrown away is at the bottom; of one whose oldest rows go, at the oldest left', () => {
+    const s = new RemoteScreen(COLS, ROWS, { overscan: 0 });
+    s.apply(snapshot(100, ['a', 'b', 'c', 'd'], { scrollbackLen: 90 }));
+    s.scrollLines(80);
+    expect([s.rowIdAt(0), s.following]).toEqual([20, false]);
+    s.apply(damage(130, ['e', 'f', 'g', 'h'], { seq: 2, scrollbackLen: 90 }));
+    expect([s.rowIdAt(0), s.following]).toEqual([40, false]);
+    s.apply(damage(140, ['i', '', '', ''], { seq: 3, scrollbackLen: 6 }));
+    expect([s.rowIdAt(0), s.following]).toEqual([140, true]);
+  });
+
   it('a place waits for the snapshot of its epoch, and puts the view and the selection there', () => {
     const s = new RemoteScreen(COLS, ROWS, { overscan: 0 });
     expect(s.marks()).toBeUndefined();

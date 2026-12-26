@@ -516,6 +516,9 @@ export class RemoteScreen implements RenderSource {
     }
     this.seq = frame.seq;
     this.oldest = frame.topId - frame.scrollbackLen;
+    // The program threw the history away (CSI 3 J) and draws anew: a reader of it is at the bottom now. Where only the
+    // oldest rows went, the reader stays at the first of those that are left.
+    if (this.oldest >= this.liveTop && this.anchorTop < this.oldest) this.follow = true;
     const prevView = this.viewTop();
     const liveMoved = this.liveTop !== frame.topId;
     this.liveTop = frame.topId;
