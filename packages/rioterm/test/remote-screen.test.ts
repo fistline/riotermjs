@@ -187,6 +187,11 @@ describe('epochs and row marks', () => {
     anew.place({ type: 'place', epoch: 6, topRowId: 7, sel: null });
     anew.apply(snapshot(20, ['x', '', '', ''], { seq: 3, epoch: 6, cols: 10 }));
     expect([anew.rowIdAt(0), anew.following]).toEqual([7, false]);
+    // A key was pressed since the marks went out, which goes to the bottom.
+    anew.scrollToBottom();
+    anew.place({ type: 'place', epoch: 7, topRowId: 9, sel: null });
+    anew.apply(snapshot(20, ['x', '', '', ''], { seq: 4, epoch: 7, cols: 12 }));
+    expect(anew.following).toBe(true);
   });
 
   it('another session has the same epoch: nothing held by row id is of it, and its place is taken', () => {

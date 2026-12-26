@@ -489,10 +489,12 @@ export class RemoteScreen implements RenderSource {
         const place = this.nextPlace?.epoch === frame.epoch ? this.nextPlace : null;
         this.nextPlace = null;
         this.takeSelection(place?.sel ?? null, this.epochNo === undefined);
-        this.epochNo = frame.epoch;
-        placed = !!place && place.topRowId !== null;
+        // Back at the bottom since it sent its marks (a key was pressed), it stays there.
+        const left = this.follow && !this.altScreen && this.epochNo !== undefined;
+        placed = !!place && place.topRowId !== null && !left;
         this.follow = !placed;
         this.anchorTop = place?.topRowId ?? 0;
+        this.epochNo = frame.epoch;
         this.matches = [];
         this.activeMatch = -1;
         this.decoByRow.clear();
