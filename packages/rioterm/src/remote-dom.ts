@@ -210,18 +210,36 @@ function modifierHeld(m: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'sh
   }
 }
 
-/** Physical key -> the character it types without modifiers (US positions), for Option-as-Meta. */
-function baseKey(e: KeyboardEvent): string | undefined {
+/** Keys that are no letter at their US places: what they type, and with Shift. */
+const US_KEYS: Record<string, string> = {
+  Minus: '-_', Equal: '=+', BracketLeft: '[{', BracketRight: ']}', Backslash: '\\|', Semicolon: ';:', Quote: '\'"',
+  Backquote: '`~', Comma: ',<', Period: '.>', Slash: '/?', Space: '  ',
+};
+/** DOM keyCode of the same keys. WebKit takes it from the character the layout has there, if it knows that one. */
+const US_KEY_CODES: Record<number, string> = {
+  189: 'Minus', 187: 'Equal', 219: 'BracketLeft', 221: 'BracketRight', 220: 'Backslash', 186: 'Semicolon', 222: 'Quote',
+  192: 'Backquote', 188: 'Comma', 190: 'Period', 191: 'Slash', 32: 'Space',
+};
+const ASCII_SYMBOL = /^[!-/:-@[-`{-~]$/;
+
+/**
+ * The key's own character, for Option as Meta: the event only has the one Option made of it. A letter is the layout's
+ * (`keyCode`), or that of the key's place where the layout has no Latin ones. What Shift makes of a symbol is known
+ * only when the event says it (a Korean layout: Option leaves `>` alone) or the key is where a US layout has it.
+ */
+function metaKey(e: KeyboardEvent): string | undefined {
   const code = e.code ?? '';
-  let m = /^Key([A-Z])$/.exec(code);
-  if (m) return e.shiftKey ? m[1] : m[1].toLowerCase();
-  m = /^Digit([0-9])$/.exec(code);
-  if (m) return m[1];
-  const punct: Record<string, string> = {
-    Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\', Semicolon: ';',
-    Quote: "'", Backquote: '`', Comma: ',', Period: '.', Slash: '/', Space: ' ',
-  };
-  return punct[code];
+  const symbol = US_KEY_CODES[e.keyCode];
+  const letter =
+    e.keyCode >= 65 && e.keyCode <= 90 ? String.fromCharCode(e.keyCode)
+    : symbol && !e.shiftKey ? undefined
+    : /^Key([A-Z])$/.exec(code)?.[1];
+  if (letter) return e.shiftKey ? letter : letter.toLowerCase();
+  const digit = /^Digit([0-9])$/.exec(code);
+  if (digit) return digit[1];
+  if (!e.shiftKey) return US_KEYS[symbol ?? code]?.[0];
+  if (ASCII_SYMBOL.test(e.key)) return e.key;
+  return US_KEYS[code]?.[symbol === code ? 1 : 0];
 }
 
 function fastHeld(e: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>, which: FastScrollModifier): boolean {
@@ -324,7 +342,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
           if (e.type !== 'keydown') return false;
           // Option as Meta also covers the layout's dead keys (Option+e/u/i/n/` on US):
           // the key is the letter, not the start of an accent composition.
-          const deadAsMeta = e.key === 'Dead' && e.altKey && !e.ctrlKey && !!options.macOptionIsMeta && isMac() && !!baseKey(e);
+          const deadAsMeta = e.key === 'Dead' && e.altKey && !e.ctrlKey && !!options.macOptionIsMeta && isMac() && !!metaKey(e);
           if (MODIFIER_KEYS.has(e.key) && !deadAsMeta) return false;
           if (options.customKeyHandler && options.customKeyHandler(e) === false) return false;
           if (isCopyShortcut(e) && copy()) return true;
@@ -334,7 +352,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
           const macOption = e.altKey && !e.ctrlKey && isMac();
           if (macOption && options.macOptionIsMeta) {
             // Option as Meta: the key's own character, with alt (the VT sends ESC + it).
-            const k = baseKey(e) ?? e.key;
+            const k = metaKey(e) ?? e.key;
             send({ type: 'key', key: k, code: e.code, mods: modsOf(e), action: e.repeat ? 'repeat' : 'press' });
           } else if ([...e.key].length === 1 && !e.ctrlKey && (!e.altKey || macOption)) {
             // macOS Option composes a character (Option+f = ƒ): that character is the input.

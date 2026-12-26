@@ -69,9 +69,10 @@ function mount(opts: MountRemoteOptions = {}, parentStyle: Partial<CSSStyleDecla
     (type === 'mousedown' || type === 'wheel' ? h.renderer.canvas : window).dispatchEvent(e);
   };
   const ta = () => parent.querySelector('textarea')!;
-  const key = (k: string, init: KeyboardEventInit = {}) => {
+  const key = (k: string, { keyCode, ...init }: KeyboardEventInit = {}) => {
     const e = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init });
-    Object.defineProperty(e, 'keyCode', { value: 70 });
+    const letter = /^Key([A-Z])$/.exec(init.code ?? '')?.[1].charCodeAt(0);
+    Object.defineProperty(e, 'keyCode', { value: keyCode ?? letter ?? 0 });
     ta().dispatchEvent(e);
   };
   const focus = () => ta().dispatchEvent(new FocusEvent('focus'));
@@ -249,6 +250,27 @@ describe('macOS Option key', () => {
     expect(sent.at(-1)).toMatchObject({ type: 'key', key: 'e', mods: { alt: true } });
     key('Dead', { code: 'IntlRo', altKey: true }); // no base character: left alone
     expect(sent).toHaveLength(1);
+  });
+
+  it('Option as Meta sends the key of the layout, and what Shift makes of it where that is known', () => {
+    platform('MacIntel');
+    const { h, sent, key } = mount({ macOptionIsMeta: true });
+    h.apply(snapshot(['', '', '', '']));
+    const meta = (k: string, code: string, keyCode: number, shiftKey = false) => {
+      key(k, { code, keyCode, altKey: true, shiftKey });
+      const e = sent.at(-1);
+      return e?.type === 'key' ? e.key : e;
+    };
+    // A US layout: M-. M-> M-_ M-b, and digits as ever.
+    expect([meta('≥', 'Period', 190), meta('˘', 'Period', 190, true)]).toEqual(['.', '>']);
+    expect([meta('—', 'Minus', 189, true), meta('∫', 'KeyB', 66), meta('⁄', 'Digit1', 49, true)]).toEqual(['_', 'b', '1']);
+    // Korean: Option leaves the symbols alone.
+    expect([meta('.', 'Period', 190), meta('>', 'Period', 190, true), meta('_', 'Minus', 189, true)]).toEqual(['.', '>', '_']);
+    // Russian: no Latin letters, so it is the key's place.
+    expect([meta('и', 'KeyB', 66), meta('И', 'KeyB', 66, true)]).toEqual(['b', 'B']);
+    // French: A is where Q is, the comma where M is, and Shift+; is a full stop.
+    expect([meta('æ', 'KeyQ', 65), meta('Æ', 'KeyQ', 65, true), meta('∞', 'KeyM', 188)]).toEqual(['a', 'A', ',']);
+    expect(meta('…', 'Comma', 190, true)).toBe(',');
   });
 
   it('elsewhere Alt is always Meta (the option does not apply)', () => {
