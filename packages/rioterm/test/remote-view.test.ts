@@ -121,6 +121,16 @@ describe('per-view selection', () => {
     expect(h.getSelection()).toBe('ls -la /tmp/fooooo/bar done');
   });
 
+  it('double click selects a word whose wide character did not fit in the last column, from either side', () => {
+    const { h, mouse } = mount({ cols: 9 });
+    h.apply(wireFrame('snapshot', { cols: 9, rows: ROWS, lines: [lineAt(0, 0, '가나다라', true), lineAt(1, 1, '마바사'), lineAt(2, 2, ''), lineAt(3, 3, '')] }));
+    for (const [row, col] of [[0, 2], [1, 2]]) {
+      mouse('mousedown', row, col, { detail: 2 });
+      mouse('mouseup', row, col);
+      expect(h.getSelection()).toBe('가나다라마바사');
+    }
+  });
+
   it('double click takes both cells of full-width punctuation, from either', () => {
     const { h, mouse } = mount();
     h.apply(snapshot(0, ['안녕。다음', '', '', '']));
@@ -374,6 +384,44 @@ describe('links', () => {
     mouse('mouseup', 0, 5, { ctrlKey: true });
     expect(opened).toEqual(['https://e.org/a']);
     expect(texts).toEqual(['https://e.org/a']);
+  });
+
+  it('opens the link that was pressed, not the one output moved under the pointer', () => {
+    const opened: string[] = [];
+    const { h, mouse } = mount({ onLink: (u) => opened.push(u), linkModifier: 'ctrl' });
+    h.apply(snapshot(0, ['x', 'https://e.org/a', 'https://e.org/b', '']));
+    mouse('mousedown', 1, 5, { ctrlKey: true });
+    h.apply(damage(1, ['https://e.org/a', 'https://e.org/b', 'more', '']));
+    mouse('mouseup', 1, 5, { ctrlKey: true });
+    expect(opened).toEqual(['https://e.org/a']);
+    // Also when it left the screen.
+    mouse('mousedown', 0, 5, { ctrlKey: true });
+    h.apply(damage(3, ['more', '', '', '']));
+    mouse('mouseup', 0, 5, { ctrlKey: true });
+    expect(opened).toEqual(['https://e.org/a', 'https://e.org/a']);
+  });
+
+  it('a hit under what covers the top rows is scrolled out from under it', () => {
+    const { h } = mount();
+    h.apply(snapshot(50, ['hit', 'b', 'hit', 'd'], { scrollbackLen: 50 }));
+    const match = (row: number) => ({ startRowId: row, startCol: 0, endRowId: row, endCol: 2 });
+    h.setSearchMatches([match(50), match(52)], -1);
+    h.setActiveMatch(1, true, 2);
+    expect(h.screen.displayOffset()).toBe(0);
+    h.setActiveMatch(0, true, 2);
+    expect(h.screen.displayOffset()).toBe(2);
+  });
+
+  it('underlines nothing after the window lost the focus: the modifier may be let go elsewhere', () => {
+    const { h, container } = mount({ onLink: () => {}, linkModifier: 'ctrl' });
+    h.apply(snapshot(0, ['x https://e.org/a', '', '', '']));
+    container.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, ctrlKey: true, clientX: 5 * h.renderer.cellWidth + 1, clientY: 1 }));
+    const hover = () => (h.renderer as unknown as { hoverLink: unknown }).hoverLink;
+    expect(hover()).not.toBeNull();
+    window.dispatchEvent(new Event('blur'));
+    expect(hover()).toBeNull();
+    h.apply(damage(0, ['x https://e.org/a', 'more', '', '']));
+    expect(hover()).toBeNull();
   });
 
   it('asks the host only while armed, and only where nothing else is a link', () => {
@@ -686,6 +734,40 @@ describe('input events a view sends', () => {
     over(3, 5);
     over(3, 5); // same cell: once
     expect(mouseEvents(sent.splice(0))).toEqual([['move', 'none', 3, 5]]);
+  });
+
+  it('wheel: Shift turns a wheel mouse sideways on a Mac, and it scrolls all the same', () => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis.navigator, 'platform');
+    const platform = (value: string) => Object.defineProperty(globalThis.navigator, 'platform', { value, configurable: true });
+    cleanups.push(() => (desc ? Object.defineProperty(globalThis.navigator, 'platform', desc) : delete (globalThis.navigator as unknown as Record<string, unknown>).platform));
+    platform('MacIntel');
+    const { h, sent, mouse } = mount({ fastScrollModifier: 'shift', fastScrollSensitivity: 5 });
+    h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50, modes: modes({ mouse: 'click', wheelToProgram: true }) }));
+    const sideways = (init: WheelEventInit) => mouse('wheel', 0, 0, { deltaX: -1, deltaY: 0, deltaMode: WheelEvent.DOM_DELTA_LINE, ...init } as WheelEventInit);
+    sideways({ shiftKey: true });
+    expect([h.screen.displayOffset(), sent.length]).toEqual([5, 0]);
+    sideways({});
+    platform('Linux x86_64');
+    sideways({ shiftKey: true });
+    expect(h.screen.displayOffset()).toBe(5);
+  });
+
+  it('scrollbar: dragged to its end during output, the view follows again', () => {
+    const { h, container } = mount();
+    h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 }));
+    h.screen.scrollToLine(25);
+    const thumb = container.querySelector<HTMLElement>('[data-rio-scrollbar="thumb"]')!;
+    const height = ROWS * h.renderer.cellHeight;
+    const at = (type: string, y: number) => thumb.dispatchEvent(new MouseEvent(type, { bubbles: true, clientY: y }));
+    at('pointerdown', 2);
+    h.apply(damage(90, ['e', 'f', 'g', 'h']));
+    // The thumb is as far down as it goes.
+    const end = 2 + (height - 16) / 2;
+    at('pointermove', end - 5);
+    expect(h.screen.following).toBe(false);
+    at('pointermove', end);
+    at('pointerup', end);
+    expect(h.screen.following).toBe(true);
   });
 
   it('wheel: fractions accumulate locally; the program gets one event when it takes the wheel; alt screen alone does nothing', () => {

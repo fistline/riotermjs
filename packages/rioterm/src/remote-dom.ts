@@ -163,7 +163,7 @@ export interface RemoteHandle {
   setFolds(epoch: number, folds: Fold[]): void;
   /** Paint search hits found by the VT. */
   setSearchMatches(matches: SearchMatch[], active?: number): void;
-  setActiveMatch(index: number, scroll?: boolean): void;
+  setActiveMatch(index: number, scroll?: boolean, covered?: number): void;
   /** Copy the selection through onCopy. False when nothing is selected or there is no onCopy. */
   copySelection(): boolean;
   getSelection(): string | undefined;
@@ -658,10 +658,11 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     }
     if (!selecting) return;
     if (released) dragTo(e);
+    const press = pending;
     endDrag();
     if (!moved) {
-      // A click, not a drag: activate the link under it.
-      const { col, row } = renderer.cellAt(e.clientX, e.clientY);
+      // A click, not a drag: activate the link that was pressed. Output may have moved another one under the pointer.
+      const { col, row } = press ? { col: press.col, row: screen.lineOf(press.rowId) } : renderer.cellAt(e.clientX, e.clientY);
       const fold = screen.foldLineAt(row);
       if (fold) {
         options.onFold?.(fold.id, e);
@@ -675,6 +676,9 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   // Whatever took the window's focus takes the `mouseup` too.
   on(win, 'blur', () => {
     if (selecting) endDrag();
+    // Nothing tells that the modifier is let go meanwhile.
+    lastMods = NO_MODS;
+    updateHover(null, NO_MODS);
   });
 
   on(container, 'mousemove', (e) => {
@@ -703,14 +707,16 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     'wheel',
     (e) => {
       e.preventDefault();
+      // On a Mac Shift turns a wheel mouse sideways.
+      const deltaY = e.deltaY === 0 && e.shiftKey && isMac() ? e.deltaX : e.deltaY;
       const fast = fastHeld(e, options.fastScrollModifier ?? 'alt');
       const sens = fast ? (options.fastScrollSensitivity ?? 5) : (options.scrollSensitivity ?? 1);
       const lines =
         e.deltaMode === WheelEvent.DOM_DELTA_LINE
-          ? -e.deltaY
+          ? -deltaY
           : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
-            ? -e.deltaY * screen.options.rows
-            : -e.deltaY / renderer.cellHeight;
+            ? -deltaY * screen.options.rows
+            : -deltaY / renderer.cellHeight;
       if (!Number.isFinite(lines)) return;
       // Trackpads send fractions of a line; keep them instead of dropping
       // them, but not across a change of direction.
@@ -737,13 +743,18 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   let track: HTMLElement | undefined;
   let thumb: HTMLElement | undefined;
   let lastBar = '';
+  const thumbSize = () => {
+    const { history, rows } = screen.scrollLinesRange();
+    const height = container.clientHeight || rows * renderer.cellHeight;
+    const size = Math.max(16, (height * rows) / (history + rows));
+    return { size, room: Math.max(1, height - size) };
+  };
   const updateScrollbar = () => {
     if (!track || !thumb) return;
-    const { history, top: above, rows } = screen.scrollLinesRange();
-    const height = container.clientHeight || rows * renderer.cellHeight;
+    const { history, top: above } = screen.scrollLinesRange();
     const show = !screen.altScreen && history > 0;
-    const thumbH = Math.max(16, (height * rows) / (history + rows));
-    const top = history > 0 ? (above / history) * (height - thumbH) : 0;
+    const { size: thumbH, room } = thumbSize();
+    const top = history > 0 ? (above / history) * room : 0;
     const key = show ? `${Math.round(thumbH)}:${Math.round(top)}` : 'hidden';
     if (key === lastBar) return;
     lastBar = key;
@@ -763,20 +774,19 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     });
     track.appendChild(thumb);
     container.appendChild(track);
-    let drag: { y: number; top: number } | null = null;
+    /** Where the pointer took the thumb, and how far down that was: the history may grow under it. */
+    let drag: { y: number; at: number } | null = null;
     on(thumb, 'pointerdown', (e) => {
       e.preventDefault();
       e.stopPropagation();
       thumb!.setPointerCapture?.(e.pointerId);
-      drag = { y: e.clientY, top: screen.scrollLinesRange().top };
+      const { history, top } = screen.scrollLinesRange();
+      drag = { y: e.clientY, at: history > 0 ? (top / history) * thumbSize().room : 0 };
     });
     on(thumb, 'pointermove', (e) => {
       if (!drag) return;
-      const { history, rows } = screen.scrollLinesRange();
-      const height = container.clientHeight || rows * renderer.cellHeight;
-      const thumbH = Math.max(16, (height * rows) / (history + rows));
-      const perPx = history / Math.max(1, height - thumbH);
-      screen.scrollToLine(Math.round(drag.top + (e.clientY - drag.y) * perPx));
+      const at = (drag.at + e.clientY - drag.y) / thumbSize().room;
+      screen.scrollToLine(Math.round(Math.min(1, at) * screen.scrollLinesRange().history));
     });
     on(thumb, 'pointerup', () => (drag = null));
     on(track, 'pointerdown', (e) => {
@@ -956,7 +966,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     },
     setFolds: (epoch, folds) => screen.setFolds(epoch, folds),
     setSearchMatches: (matches, active) => screen.setSearchMatches(matches, active),
-    setActiveMatch: (index, scroll) => screen.setActiveMatch(index, scroll),
+    setActiveMatch: (index, scroll, covered) => screen.setActiveMatch(index, scroll, covered),
     copySelection: copy,
     getSelection: () => screen.getSelection(),
     selectAll: () => screen.selectAll(),

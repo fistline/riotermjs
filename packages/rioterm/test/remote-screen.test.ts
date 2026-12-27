@@ -383,6 +383,24 @@ describe('link detection', () => {
     }
   });
 
+  it('takes an address out of Markdown shown as written, a list and a table', () => {
+    const at = (shown: string) => {
+      const s = new RemoteScreen(100, ROWS);
+      s.apply(snapshot(0, [shown], { cols: 100 }));
+      const uris = [...shown].map((_, col) => s.linkAt(0, col)?.uri);
+      return [...new Set(uris)].filter((uri) => uri !== undefined);
+    };
+    for (const shown of ['**https://e.org/a**', '*https://e.org/a*,', '~~https://e.org/a~~', '_https://e.org/a_', '__https://e.org/a__.', '**https://e.org/a**를', 'x│https://e.org/a│', '|https://e.org/a|']) {
+      expect(at(shown), shown).toEqual(['https://e.org/a']);
+    }
+    expect(at('https://e.org:3000,https://e.org:5173;http://e.org/c')).toEqual(['https://e.org:3000', 'https://e.org:5173', 'http://e.org/c']);
+    expect(at('[https://e.org/a](https://e.org/b)')).toEqual(['https://e.org/a', 'https://e.org/b']);
+    // Its own characters stay, and an address is none in the middle of a word.
+    for (const uri of ['https://e.org/a_b_', 'https://e.org/~me/*?q=a,b;c', 'https://e.org/?u=https://f.org/x']) expect(at(uri)).toEqual([uri]);
+    expect(at('_https://e.org/a_b_')).toEqual(['https://e.org/a_b']);
+    expect(at('xhttps://e.org/a')).toEqual([]);
+  });
+
   it('joinFullRows: an address that fills its row goes on in the next, and says so', () => {
     let tmux = false;
     const s = new RemoteScreen(COLS, 8, { joinFullRows: () => tmux });

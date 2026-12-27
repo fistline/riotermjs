@@ -275,14 +275,18 @@ const DRAWN_LINE = /[\u2500-\u259f]/;
 const WORD_END = /^[:;,.]$/;
 
 // Scheme URLs. Trailing punctuation and unbalanced closers are trimmed after. CJK and full-width punctuation
-// (not the letters 々〆〇) is the sentence's, never the address's.
-const URL_RE =
-  /\b(?:https?|ftp|file):\/\/[^\s<>"'`\u0000\u2018-\u201f\u2026\u3001-\u3004\u3008-\u3020\u3030\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
-const TRAILING = '.,;:!?';
+// (not the letters 々〆〇) and drawn lines (a table) are never the address's.
+const SCHEME = '(?:https?|ftp|file):\\/\\/';
+/** The rest of an address: up to `](` (Markdown's `[address](address)`) or the next address of a list. */
+const URL_REST_CHARS = `(?:(?!\\]\\(|[,;]${SCHEME})[^\\s<>"'\`\\u0000\\u2018-\\u201f\\u2026\\u2500-\\u259f\\u3001-\\u3004\\u3008-\\u3020\\u3030\\uff01-\\uff0f\\uff1a-\\uff20\\uff3b-\\uff40\\uff5b-\\uff65])+`;
+const URL_RE = new RegExp(SCHEME + URL_REST_CHARS, 'g');
+const TRAILING = '.,;:!?|';
 const CLOSERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
 /** What an address goes on with at the start of the next row, and one starting there instead. */
-const URL_REST = new RegExp(`^${URL_RE.source.slice(URL_RE.source.lastIndexOf('['))}`);
-const URL_START = /^(?:https?|ftp|file):\/\//;
+const URL_REST = new RegExp(`^${URL_REST_CHARS}`);
+const URL_START = new RegExp(`^${SCHEME}`);
+/** Markdown's emphasis right before an address, in a text shown as it was written. */
+const EMPHASIS = /(?:\*+|~~|_+)$/;
 /** Characters read to each side for a link. A longer line has none where it is cut: part of an address is another one. */
 const LINK_CHARS = 16_384;
 /**
@@ -318,6 +322,15 @@ function bareAddress(raw: string): string {
     } else if (end === text.length || !TRAILING.includes(text[end - 1])) break;
   }
   return text.slice(0, end);
+}
+
+/** An address without the end of the emphasis it stands in: `**https://x.y/a**`. A `_` is an address's own but at its end. */
+function withoutEmphasis(raw: string, before: string): string {
+  const mark = EMPHASIS.exec(before)?.[0];
+  if (!mark) return raw;
+  if (mark[0] !== '_') return raw.split(mark, 1)[0];
+  const text = withoutEnd(raw, TRAILING);
+  return text.endsWith(mark) ? text.slice(0, -mark.length) : raw;
 }
 
 export interface RemoteScreenOptions {
@@ -760,7 +773,7 @@ export class RemoteScreen implements RenderSource {
   }
 
   /** Viewport line of a row (may be outside the viewport). */
-  private lineOf(id: number): number {
+  lineOf(id: number): number {
     return this.placeOf(id) - this.placeOf(this.viewTop());
   }
 
@@ -1309,7 +1322,7 @@ export class RemoteScreen implements RenderSource {
       if (pc < 0) {
         if (!this.rowsById.get(sid - 1)?.wrapped) break;
         pid = sid - 1;
-        pc = cols - 1;
+        pc = cols - 1 - this.wrapGap(pid);
       }
       if (this.charClass(pid, pc) !== cls) break;
       sid = pid;
@@ -1319,8 +1332,9 @@ export class RemoteScreen implements RenderSource {
     for (let guard = 0; guard < reach; guard++) {
       let nid = eid;
       let nc = ec + 1;
-      if (nc >= cols) {
-        if (!this.rowsById.get(eid)?.wrapped) break;
+      const wrapped = !!this.rowsById.get(eid)?.wrapped;
+      if (nc >= (wrapped ? cols - this.wrapGap(eid) : cols)) {
+        if (!wrapped) break;
         nid = eid + 1;
         nc = 0;
       }
@@ -1364,7 +1378,7 @@ export class RemoteScreen implements RenderSource {
   }
 
   /** Make hit `index` current; optionally scroll it to the middle. */
-  setActiveMatch(index: number, scroll = true): void {
+  setActiveMatch(index: number, scroll = true, covered = 0): void {
     this.activeMatch = index;
     this.rebuildDecorations();
     const m = this.matches[index];
@@ -1377,7 +1391,7 @@ export class RemoteScreen implements RenderSource {
     }
     if (scroll) {
       const line = this.lineOf(m.startRowId);
-      if (line < 0 || line >= this.options.rows) this.scrollToRow(m.startRowId, 'center');
+      if (line < covered || line >= this.options.rows) this.scrollToRow(m.startRowId, 'center');
     }
   }
 
@@ -1555,6 +1569,7 @@ export class RemoteScreen implements RenderSource {
     for (const m of line.text.matchAll(URL_RE)) {
       let raw = m[0];
       const from = m.index!;
+      if (/[A-Za-z0-9]/.test(line.text[from - 1] ?? '')) continue;
       if (line.cut[0] && !/\s/.test(line.text.slice(0, from))) continue;
       const pos = line.pos.slice(from, from + raw.length);
       let end = line;
@@ -1576,7 +1591,7 @@ export class RemoteScreen implements RenderSource {
       }
       // Part of an address is another address: none is better.
       if ((full && end.cut[1]) || raw.length > LINK_CHARS) continue;
-      const uri = bareAddress(raw);
+      const uri = bareAddress(withoutEmphasis(raw, line.text.slice(Math.max(0, from - 3), from)));
       if (uri.length <= 9) continue;
       const last = pos[uri.length - 1];
       hits.push({ start: pos[0], end: last, uri, ...(last[0] > line.rows[1] ? { joined: true } : {}) });
