@@ -429,6 +429,14 @@ describe('link detection', () => {
     show('up https://e.org/?u=', 'x&v=https://e.org/ab', 'cd rest');
     for (const line of [0, 1, 2]) expect(s.linkAt(line, 1 + 8 * +(line < 2))?.uri).toBe('https://e.org/?u=x&v=https://e.org/abcd');
 
+    // What follows an address that ends with its row, and is no part of it.
+    for (const next of ['HTTP/1.1', '$ ', '# ls', '❯ git', '%']) {
+      show('get https://e.org/ab', next);
+      expect(s.linkAt(0, 6)).toMatchObject({ uri: 'https://e.org/ab' });
+    }
+    show('get https://e.org/ab', '#top HTTP');
+    expect(s.linkAt(0, 6)?.uri).toBe('https://e.org/ab#top');
+
     // The next row is not held yet: whether the address goes on there is not known.
     const part = new RemoteScreen(COLS, ROWS, { joinFullRows: () => true });
     part.apply(snapshot(10, ['r10', 'r11', 'r12', 'r13']));

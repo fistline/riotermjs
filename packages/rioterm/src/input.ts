@@ -88,6 +88,10 @@ export function isCjkChar(data: string): boolean {
 
 export const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'AltGraph', 'Dead']);
 
+/** On these keys nothing goes to a program: Num Lock, the volume, Print Screen. The view does not take them for typing either. */
+const NAMED_FOR_PROGRAMS = /^(?:Enter|Tab|Backspace|Escape|Arrow\w+|Home|End|Page\w+|Insert|Delete|F\d+)$/;
+export const namedForPrograms = (e: KeyboardEvent) => NAMED_FOR_PROGRAMS.test(e.key) || /^Numpad/.test(e.code ?? '');
+
 export const isMac = () => /Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? '');
 
 /** The letter or syllable at the end; old Korean writes a syllable as a run of conjoining letters. */

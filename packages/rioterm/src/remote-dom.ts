@@ -15,7 +15,7 @@
 
 import { A11yMirror, type A11yMirrorOptions } from './a11y.js';
 import { CanvasRenderer, type CanvasLiveOptions, type CanvasRendererOptions } from './canvas.js';
-import { attachInput, chordLetter, isMac, MODIFIER_KEYS, PreeditOverlay, type InputHandle } from './input.js';
+import { attachInput, chordLetter, isMac, MODIFIER_KEYS, namedForPrograms, PreeditOverlay, type InputHandle } from './input.js';
 import {
   RemoteScreen,
   type Fold,
@@ -78,6 +78,8 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
   onFold?: (foldId: number, event: MouseEvent) => void;
   /** Copy when a mouse selection ends. Default false. */
   copyOnSelect?: boolean;
+  /** A person has selected something with the pointer, and let go of it: X11 and Wayland keep it for the middle button. */
+  onSelect?: (text: string, range: RowRange | null) => void;
   /** Characters that end a word for double-click selection. Default: DEFAULT_WORD_SEPARATORS. */
   wordSeparators?: string;
   /** Right click selects the word under the pointer, unless it lands in the selection. Default false. */
@@ -289,6 +291,18 @@ function optionSymbol(e: KeyboardEvent): boolean {
   return e.key !== own;
 }
 
+/** What a notch of the wheel scrolls: the usual number, also of WebKitGTK's own pages at a common size of window. */
+const LINES_PER_NOTCH = 3;
+/**
+ * How far a mouse's wheel was turned, up positive; undefined for a touchpad and where the event does not tell. WebKitGTK
+ * makes a notch more pixels the higher the page is, 84 at 775: several reports to a program for one notch. A notch is 120
+ * in `wheelDelta`, and a touchpad's is three times its pixels, as on a Mac (where a mouse's is too, already accelerated).
+ */
+function wheelNotches(wheelDelta: number | undefined, delta: number, mode: number): number | undefined {
+  if (!wheelDelta || mode !== WheelEvent.DOM_DELTA_PIXEL || isMac()) return undefined;
+  return Math.abs(Math.abs(wheelDelta) - 3 * Math.abs(delta)) <= 1 ? undefined : wheelDelta / 120;
+}
+
 function fastHeld(e: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>, which: FastScrollModifier): boolean {
   return which === 'ctrl' ? e.ctrlKey : which === 'meta' ? e.metaKey : which === 'shift' ? e.shiftKey : e.altKey;
 }
@@ -348,6 +362,10 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     options.onCopy(text, screen.selectionRange());
     return true;
   };
+  const selected = () => {
+    const text = options.onSelect && screen.getSelection();
+    if (text) options.onSelect!(text, screen.selectionRange());
+  };
   /** Input reached the program: the selection is stale and the reader returns to the bottom. */
   const afterInput = () => {
     screen.clearSelection();
@@ -399,6 +417,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
           // Browser shortcuts (cmd+v arrives as a paste event).
           if (e.metaKey) return false;
           if (e.ctrlKey && e.shiftKey && chordLetter(e) === 'v') return false;
+          if (!deadAsMeta && !typesText(e) && !namedForPrograms(e)) return false;
           const macOption = e.altKey && !e.ctrlKey && isMac();
           if (macOption && options.macOptionIsMeta && !optionSymbol(e)) {
             // Option as Meta: the key's own character, with alt (the VT sends ESC + it).
@@ -561,7 +580,9 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     stopEdge();
     selecting = false;
     pending = null;
-    if (moved && options.copyOnSelect) copy();
+    if (!moved) return;
+    if (options.copyOnSelect) copy();
+    selected();
   };
   const releaseProgram = (e: MouseEvent) => {
     heldAgain();
@@ -593,7 +614,10 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     }
     // On a Mac Ctrl+click is the right click, unless Ctrl is for links.
     if (e.button === 2 || (e.button === 0 && e.ctrlKey && isMac() && linkModifier() !== 'ctrl')) {
-      if (options.rightClickSelectsWord && !screen.selectionContains(row, col)) screen.selectionBegin(row, col, 'word');
+      if (options.rightClickSelectsWord && !screen.selectionContains(row, col)) {
+        screen.selectionBegin(row, col, 'word');
+        selected();
+      }
       return;
     }
     if (e.button !== 0) return;
@@ -707,16 +731,23 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     'wheel',
     (e) => {
       e.preventDefault();
-      // On a Mac Shift turns a wheel mouse sideways.
-      const deltaY = e.deltaY === 0 && e.shiftKey && isMac() ? e.deltaX : e.deltaY;
+      // Shift turns the wheel of a mouse sideways (macOS, GTK).
+      const sideways = e.deltaY === 0 && e.shiftKey;
+      const deltaY = sideways ? e.deltaX : e.deltaY;
+      const toProgram = owner && screen.modes.wheelToProgram && !e.shiftKey;
+      const { wheelDeltaX, wheelDeltaY } = e as WheelEvent & { wheelDeltaX?: number; wheelDeltaY?: number };
+      const notches = wheelNotches(sideways ? wheelDeltaX : wheelDeltaY, deltaY, e.deltaMode);
       const fast = fastHeld(e, options.fastScrollModifier ?? 'alt');
       const sens = fast ? (options.fastScrollSensitivity ?? 5) : (options.scrollSensitivity ?? 1);
       const lines =
-        e.deltaMode === WheelEvent.DOM_DELTA_LINE
-          ? -deltaY
-          : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
-            ? -deltaY * screen.options.rows
-            : -deltaY / renderer.cellHeight;
+        notches !== undefined
+          ? // A program with the mouse scrolls by its own number of lines for each report.
+            notches * (toProgram && screen.modes.mouse !== 'none' ? 1 : LINES_PER_NOTCH)
+          : e.deltaMode === WheelEvent.DOM_DELTA_LINE
+            ? -deltaY
+            : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
+              ? -deltaY * screen.options.rows
+              : -deltaY / renderer.cellHeight;
       if (!Number.isFinite(lines)) return;
       // Trackpads send fractions of a line; keep them instead of dropping
       // them, but not across a change of direction.
@@ -727,11 +758,11 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       wheelAcc -= whole;
       // wheelToProgram covers mouse tracking and alternate scroll (alt
       // screen + 1007); the VT encodes either. Shift keeps the wheel local.
-      if (owner && screen.modes.wheelToProgram && !e.shiftKey) {
+      // The alternate screen has no history here. With Shift the host may know who keeps it (tmux); it is no report.
+      if (toProgram || (owner && screen.altScreen && e.shiftKey)) {
         const { col, row } = renderer.cellAt(e.clientX, e.clientY);
         send({ type: 'mouse', action: { kind: 'wheel', lines: whole }, button: 'none', col, row: programRow(row), mods: modsOf(e) });
       } else if (!screen.altScreen) {
-        // The alternate screen has no scrollback: nothing to scroll.
         screen.scrollLines(whole);
       }
     },

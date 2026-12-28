@@ -282,9 +282,12 @@ const URL_REST_CHARS = `(?:(?!\\]\\(|[,;]${SCHEME})[^\\s<>"'\`\\u0000\\u2018-\\u
 const URL_RE = new RegExp(SCHEME + URL_REST_CHARS, 'g');
 const TRAILING = '.,;:!?|';
 const CLOSERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
-/** What an address goes on with at the start of the next row, and one starting there instead. */
+/**
+ * What an address goes on with at the start of the next row; and what is no part of it: another address, a shell's
+ * prompt, the version that ends an HTTP request's first line.
+ */
 const URL_REST = new RegExp(`^${URL_REST_CHARS}`);
-const URL_START = new RegExp(`^${SCHEME}`);
+const URL_START = new RegExp(`^(?:${SCHEME}|HTTP/\\d|[$#%❯➜](?:\\s|$))`);
 /** Markdown's emphasis right before an address, in a text shown as it was written. */
 const EMPHASIS = /(?:\*+|~~|_+)$/;
 /** Characters read to each side for a link. A longer line has none where it is cut: part of an address is another one. */

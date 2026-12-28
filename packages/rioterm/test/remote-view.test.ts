@@ -51,6 +51,9 @@ afterEach(() => {
   seq = 1;
 });
 
+/** happy-dom has no `wheelDelta`. */
+const wheelDeltas = (init: object) => Object.fromEntries(Object.entries(init).filter(([k]) => k.startsWith('wheelDelta')));
+
 function mount(opts: MountRemoteOptions = {}) {
   const ctx = installRecordingContext();
   const parent = document.createElement('div');
@@ -74,7 +77,7 @@ function mount(opts: MountRemoteOptions = {}) {
     // pointer position and modifiers a browser would carry.
     if (type === 'wheel') {
       const m = full as MouseEventInit;
-      for (const [k, v] of Object.entries({ clientX: m.clientX, clientY: m.clientY, shiftKey: !!m.shiftKey, ctrlKey: !!m.ctrlKey, altKey: !!m.altKey, metaKey: !!m.metaKey })) {
+      for (const [k, v] of Object.entries({ clientX: m.clientX, clientY: m.clientY, shiftKey: !!m.shiftKey, ctrlKey: !!m.ctrlKey, altKey: !!m.altKey, metaKey: !!m.metaKey, ...wheelDeltas(init) })) {
         if ((e as unknown as Record<string, unknown>)[k] !== v) Object.defineProperty(e, k, { value: v });
       }
     }
@@ -87,6 +90,41 @@ function mount(opts: MountRemoteOptions = {}) {
 // ------------------------------------------------------------ selection
 
 describe('per-view selection', () => {
+  it('stays while a key is pressed that no program gets', () => {
+    const { h, sent, container } = mount();
+    h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 }));
+    h.scrollLines(2);
+    h.selectAll();
+    const press = (key: string, code = key) => {
+      const e = new KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true });
+      container.querySelector('textarea')!.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    for (const key of ['NumLock', 'ScrollLock', 'AudioVolumeUp', 'PrintScreen', 'Copy']) expect(press(key)).toBe(false);
+    expect([h.screen.hasSelection(), h.screen.displayOffset(), sent]).toEqual([true, 2, []]);
+    // The keypad's 5 without Num Lock.
+    expect(press('Clear', 'Numpad5')).toBe(true);
+    expect([h.screen.hasSelection(), h.screen.displayOffset()]).toEqual([false, 0]);
+    for (const key of ['F5', 'Insert', 'PageUp', 'Escape']) expect(press(key)).toBe(true);
+    expect(sent).toHaveLength(5);
+  });
+
+  it('tells the host what a person selected, when the pointer lets go', () => {
+    const told: string[] = [];
+    const { h, mouse } = mount({ onSelect: (t) => told.push(t), rightClickSelectsWord: true });
+    h.apply(snapshot(0, ['hello world', 'second', '', '']));
+    mouse('mousedown', 0, 0);
+    mouse('mousemove', 0, 4);
+    expect(told).toEqual([]);
+    mouse('mouseup', 0, 4);
+    mouse('mousedown', 1, 3);
+    mouse('mouseup', 1, 3); // a click selects nothing
+    mouse('mousedown', 0, 7, { button: 2 });
+    mouse('mousedown', 0, 7, { button: 2 }); // in the selection
+    h.selectAll(); // the host's own
+    expect(told).toEqual(['hello', 'world']);
+  });
+
   it('drag selects; a plain click selects nothing and clears', () => {
     const { h, mouse } = mount();
     h.apply(snapshot(0, ['hello world', 'second', '', '']));
@@ -736,7 +774,7 @@ describe('input events a view sends', () => {
     expect(mouseEvents(sent.splice(0))).toEqual([['move', 'none', 3, 5]]);
   });
 
-  it('wheel: Shift turns a wheel mouse sideways on a Mac, and it scrolls all the same', () => {
+  it('wheel: Shift turns a wheel mouse sideways, and it scrolls all the same', () => {
     const desc = Object.getOwnPropertyDescriptor(globalThis.navigator, 'platform');
     const platform = (value: string) => Object.defineProperty(globalThis.navigator, 'platform', { value, configurable: true });
     cleanups.push(() => (desc ? Object.defineProperty(globalThis.navigator, 'platform', desc) : delete (globalThis.navigator as unknown as Record<string, unknown>).platform));
@@ -749,7 +787,39 @@ describe('input events a view sends', () => {
     sideways({});
     platform('Linux x86_64');
     sideways({ shiftKey: true });
+    expect([h.screen.displayOffset(), sent.length]).toEqual([10, 0]);
+    // A full-screen program: no history here, but the host may know who keeps one.
+    h.apply(snapshot(0, ['vim', '', '', ''], { seq: 2, epoch: 1, altScreen: true, modes: modes({ mouse: 'click', wheelToProgram: true }) }));
+    sideways({ shiftKey: true });
+    expect(sent).toMatchObject([{ type: 'mouse', action: { kind: 'wheel', lines: 5 }, mods: { shift: true } }]);
+  });
+
+  it('wheel: a notch of a mouse is one report or three lines, however many pixels it is; a touchpad goes by pixels', () => {
+    const { h, sent, mouse } = mount();
+    const wheel = (deltaY: number, wheelDeltaY: number, init: WheelEventInit = {}) =>
+      mouse('wheel', 0, 0, { deltaY, wheelDeltaY, ...init } as WheelEventInit);
+    h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { scrollbackLen: 50 }));
+    // WebKitGTK in a window 775 high, and in a low one.
+    wheel(-84, 120);
+    wheel(-54, 120);
+    expect(h.screen.displayOffset()).toBe(6);
+    // A fine wheel tells parts of a notch.
+    for (let i = 0; i < 4; i++) wheel(21, -30);
+    expect(h.screen.displayOffset()).toBe(3);
+    // A touchpad: its wheelDelta is three times its pixels.
+    const line = h.renderer.cellHeight;
+    wheel(-2 * line, 6 * line);
     expect(h.screen.displayOffset()).toBe(5);
+
+    const lines = () => sent.splice(0).map((e) => e.type === 'mouse' && e.action.kind === 'wheel' && e.action.lines);
+    h.apply(damage(50, ['a', 'b', 'c', 'd'], { modes: modes({ mouse: 'click', wheelToProgram: true }) }));
+    wheel(-84, 120);
+    wheel(168, -240);
+    expect(lines()).toEqual([1, -2]);
+    // A pager without the mouse gets arrow keys, one for each line.
+    h.apply(damage(50, ['a', 'b', 'c', 'd'], { seq: 3, modes: modes({ wheelToProgram: true }) }));
+    wheel(-84, 120);
+    expect(lines()).toEqual([3]);
   });
 
   it('scrollbar: dragged to its end during output, the view follows again', () => {
