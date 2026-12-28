@@ -795,6 +795,10 @@ describe('input events a view sends', () => {
   });
 
   it('wheel: a notch of a mouse is one report or three lines, however many pixels it is; a touchpad goes by pixels', () => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis.navigator, 'platform');
+    const platform = (value: string) => Object.defineProperty(globalThis.navigator, 'platform', { value, configurable: true });
+    cleanups.push(() => (desc ? Object.defineProperty(globalThis.navigator, 'platform', desc) : delete (globalThis.navigator as unknown as Record<string, unknown>).platform));
+    platform('Linux x86_64');
     const { h, sent, mouse } = mount();
     const wheel = (deltaY: number, wheelDeltaY: number, init: WheelEventInit = {}) =>
       mouse('wheel', 0, 0, { deltaY, wheelDeltaY, ...init } as WheelEventInit);
@@ -820,6 +824,10 @@ describe('input events a view sends', () => {
     h.apply(damage(50, ['a', 'b', 'c', 'd'], { seq: 3, modes: modes({ wheelToProgram: true }) }));
     wheel(-84, 120);
     expect(lines()).toEqual([3]);
+    // Windows scrolls a notch by the lines a person set there, and so by its pixels.
+    platform('Win32');
+    wheel(-5 * line, 120);
+    expect(lines()).toEqual([5]);
   });
 
   it('scrollbar: dragged to its end during output, the view follows again', () => {

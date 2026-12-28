@@ -93,6 +93,7 @@ const NAMED_FOR_PROGRAMS = /^(?:Enter|Tab|Backspace|Escape|Arrow\w+|Home|End|Pag
 export const namedForPrograms = (e: KeyboardEvent) => NAMED_FOR_PROGRAMS.test(e.key) || /^Numpad/.test(e.code ?? '');
 
 export const isMac = () => /Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? '');
+export const isLinux = () => /Linux/.test(globalThis.navigator?.platform ?? '');
 
 /** The letter or syllable at the end; old Korean writes a syllable as a run of conjoining letters. */
 const LAST_HANGUL =

@@ -15,7 +15,7 @@
 
 import { A11yMirror, type A11yMirrorOptions } from './a11y.js';
 import { CanvasRenderer, type CanvasLiveOptions, type CanvasRendererOptions } from './canvas.js';
-import { attachInput, chordLetter, isMac, MODIFIER_KEYS, namedForPrograms, PreeditOverlay, type InputHandle } from './input.js';
+import { attachInput, chordLetter, isLinux, isMac, MODIFIER_KEYS, namedForPrograms, PreeditOverlay, type InputHandle } from './input.js';
 import {
   RemoteScreen,
   type Fold,
@@ -294,12 +294,12 @@ function optionSymbol(e: KeyboardEvent): boolean {
 /** What a notch of the wheel scrolls: the usual number, also of WebKitGTK's own pages at a common size of window. */
 const LINES_PER_NOTCH = 3;
 /**
- * How far a mouse's wheel was turned, up positive; undefined for a touchpad and where the event does not tell. WebKitGTK
- * makes a notch more pixels the higher the page is, 84 at 775: several reports to a program for one notch. A notch is 120
- * in `wheelDelta`, and a touchpad's is three times its pixels, as on a Mac (where a mouse's is too, already accelerated).
+ * How far a mouse's wheel was turned, up positive; undefined for a touchpad, and where it is not WebKitGTK that tells.
+ * WebKitGTK makes a notch more pixels the higher the page is, 84 at 775: several reports to a program for one notch. A
+ * notch is 120 in `wheelDelta`, and a touchpad's is three times its pixels.
  */
 function wheelNotches(wheelDelta: number | undefined, delta: number, mode: number): number | undefined {
-  if (!wheelDelta || mode !== WheelEvent.DOM_DELTA_PIXEL || isMac()) return undefined;
+  if (!wheelDelta || mode !== WheelEvent.DOM_DELTA_PIXEL || !isLinux()) return undefined;
   return Math.abs(Math.abs(wheelDelta) - 3 * Math.abs(delta)) <= 1 ? undefined : wheelDelta / 120;
 }
 
