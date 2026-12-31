@@ -25,6 +25,7 @@ import {
   STYLE_ITALIC,
   STYLE_STRIKEOUT,
   STYLE_UNDERLINE,
+  Tabs,
   WIDE_SPACER,
   WIDE_WIDE,
   type Disposable,
@@ -262,6 +263,11 @@ export interface ViewPlace {
 
 export type SelectionKind = 'simple' | 'block' | 'word' | 'line';
 
+/** Rows a selected word or line may take, and how many are asked for at a time. */
+const WORD_ROWS = 1000;
+const LINE_ROWS = 4000;
+const GROW_ROWS = 500;
+
 /** Characters of a fold's label that take two columns (Hangul, CJK, full-width). */
 const WIDE_LABEL = /[\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]/;
 
@@ -275,10 +281,10 @@ const DRAWN_LINE = /[\u2500-\u259f]/;
 const WORD_END = /^[:;,.]$/;
 
 // Scheme URLs. Trailing punctuation and unbalanced closers are trimmed after. CJK and full-width punctuation
-// (not the letters 々〆〇) and drawn lines (a table) are never the address's.
+// (not the letters 々〆〇), drawn lines (a table), and the arrows and `¬` a program ends a line with are never the address's.
 const SCHEME = '(?:https?|ftp|file):\\/\\/';
 /** The rest of an address: up to `](` (Markdown's `[address](address)`) or the next address of a list. */
-const URL_REST_CHARS = `(?:(?!\\]\\(|[,;]${SCHEME})[^\\s<>"'\`\\u0000\\u2018-\\u201f\\u2026\\u2500-\\u259f\\u3001-\\u3004\\u3008-\\u3020\\u3030\\uff01-\\uff0f\\uff1a-\\uff20\\uff3b-\\uff40\\uff5b-\\uff65])+`;
+const URL_REST_CHARS = `(?:(?!\\]\\(|[,;]${SCHEME})[^\\s<>"'\`\\u0000\\u00ac\\u2018-\\u201f\\u2026\\u2190-\\u21ff\\u2500-\\u259f\\u3001-\\u3004\\u3008-\\u3020\\u3030\\uff01-\\uff0f\\uff1a-\\uff20\\uff3b-\\uff40\\uff5b-\\uff65])+`;
 const URL_RE = new RegExp(SCHEME + URL_REST_CHARS, 'g');
 const TRAILING = '.,;:!?|';
 const CLOSERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
@@ -328,9 +334,15 @@ function bareAddress(raw: string): string {
 }
 
 /** An address without the end of the emphasis it stands in: `**https://x.y/a**`. A `_` is an address's own but at its end. */
-function withoutEmphasis(raw: string, before: string): string {
+function withoutEmphasis(raw: string, before: string, open: () => boolean): string {
   const mark = EMPHASIS.exec(before)?.[0];
-  if (!mark) return raw;
+  if (!mark) {
+    // It may stand around more than the address: `(**See https://x.y/a**)를`. An address may end in `**` itself.
+    const at = raw.lastIndexOf('**');
+    const after = withoutEnd(raw.slice(at + 2), `${TRAILING})]}`);
+    const ends = at > 0 && (after === '' || PARTICLE.test(`a${after}`));
+    return ends && open() ? withoutEnd(raw.slice(0, at), '*') : raw;
+  }
   if (mark[0] !== '_') return raw.split(mark, 1)[0];
   const text = withoutEnd(raw, TRAILING);
   return text.endsWith(mark) ? text.slice(0, -mark.length) : raw;
@@ -399,6 +411,12 @@ export class RemoteScreen implements RenderSource {
     unit?: [[number, number], [number, number]];
     from?: [number, number];
     empty?: boolean;
+    /** Rows as they were when the selection was made, of those that have been drawn anew since. */
+    before?: Map<number, Row>;
+    /** Everything (selectAll), whatever is drawn later. */
+    all?: boolean;
+    /** A word or a line that goes on in rows this view has not: where the pointer took it and is now, until they came. */
+    growing?: { at: [number, number]; to?: [number, number] };
   } | null = null;
   private updateListeners = new Set<() => void>();
   private resyncListeners = new Set<() => void>();
@@ -519,6 +537,7 @@ export class RemoteScreen implements RenderSource {
         this.folds = this.nextFolds?.epoch === frame.epoch ? this.nextFolds.folds : [];
         this.nextFolds = null;
       }
+      if (sameNumbers) for (const [id, row] of this.rowsById) this.keepSelected(id, row);
       this.rowsById.clear();
       this.requested.clear();
       this.title = frame.title ?? this.title;
@@ -584,6 +603,7 @@ export class RemoteScreen implements RenderSource {
       if (this.storeLine(line.id, line, links)) this.markId(line.id);
       else this.protocolErrors++;
     }
+    this.growSelection();
     this.emitUpdate();
     return true;
   }
@@ -643,7 +663,7 @@ export class RemoteScreen implements RenderSource {
     const left = sel.block ? !!old && old.head[1] < old.anchor[1] : back;
     const [first, last] = [back ? end : start, back ? start : end];
     const [near, far] = [left ? end : start, left ? start : end];
-    this.sel = { anchor: [first[0], near[1]], head: [last[0], far[1]], kind: sel.block ? 'block' : 'simple' };
+    this.sel = { anchor: [first[0], near[1]], head: [last[0], far[1]], kind: sel.block ? 'block' : 'simple', all: old?.all };
   }
 
   /** Epoch of the rows this view holds (-1 before the first snapshot). */
@@ -813,7 +833,9 @@ export class RemoteScreen implements RenderSource {
     const margin = this.overscanRows() + rows;
     const view = this.placeOf(this.viewTop());
     if (this.rowsById.size <= rows * 4 + margin * 2) return;
+    const unit = this.sel?.growing && this.sel.unit;
     for (const id of this.rowsById.keys()) {
+      if (unit && id >= unit[0][0] && id <= unit[1][0]) continue;
       const nearLive = id >= this.liveTop - rows && id < this.liveTop + rows;
       const place = this.placeOf(id);
       const nearView = place >= view - margin && place < view + rows + margin && !this.spanAt(id);
@@ -824,6 +846,8 @@ export class RemoteScreen implements RenderSource {
   private storeLine(id: number, line: WireLine, links: Map<number, string> | null): boolean {
     const row = this.buildRow(line, links);
     if (!row) return false;
+    const before = this.sel && this.rowsById.get(id);
+    if (before) this.keepSelected(id, before);
     this.rowsById.set(id, row);
     this.gen++;
     return true;
@@ -1085,7 +1109,8 @@ export class RemoteScreen implements RenderSource {
     const at: [number, number] = [rowId, col];
     if (kind === 'word' || kind === 'line') {
       const unit = kind === 'word' ? this.wordBounds(at) : this.lineBounds(at[0]);
-      this.sel = { anchor: unit[0], head: unit[1], kind, unit };
+      this.sel = { anchor: unit[0], head: unit[1], kind, unit, growing: { at } };
+      this.askToGrow();
     } else {
       this.sel = { anchor: at, head: at, kind };
       if (sideRight !== undefined) Object.assign(this.sel, { from: this.edgeOf(at, sideRight), empty: true });
@@ -1141,6 +1166,9 @@ export class RemoteScreen implements RenderSource {
 
   private extendTo(at: [number, number], sideRight?: boolean): void {
     const s = this.sel!;
+    s.before = undefined;
+    s.all = false;
+    if (s.growing) s.growing.to = at;
     if (s.unit) {
       const [us, ue] = s.unit;
       const [bs, be] = s.kind === 'word' ? this.wordBounds(at) : this.lineBounds(at[0]);
@@ -1161,6 +1189,64 @@ export class RemoteScreen implements RenderSource {
     this.emitUpdate();
   }
 
+  /** The selected word or line goes on in rows that are still to come. */
+  get selectionGrows(): boolean {
+    return !!this.sel?.growing;
+  }
+
+  /** Ask for the rows a selected word or line goes on in, some at a time. */
+  private askToGrow(): void {
+    const s = this.sel!;
+    const [first, last] = s.unit!;
+    const most = s.kind === 'word' ? WORD_ROWS : LINE_ROWS;
+    const ask = (from: number, to: number) => {
+      for (let id = from; id < to; id++) this.requested.add(id);
+      this.requestRows!(from, to - from);
+    };
+    // Whether the row above goes on in this one is known when it is here.
+    const above = first[1] === 0 && first[0] > this.minTop() && !this.rowsById.has(first[0] - 1);
+    const end = this.options.cols - 1 - this.wrapGap(last[0]);
+    const below = last[1] >= end && !!this.rowsById.get(last[0])?.wrapped && !this.rowsById.has(last[0] + 1);
+    if (!this.requestRows || this.altScreen || !(above || below) || last[0] - first[0] >= most) {
+      s.growing = undefined;
+      return;
+    }
+    if (above && !this.requested.has(first[0] - 1)) ask(Math.max(this.minTop(), first[0] - GROW_ROWS), first[0]);
+    if (below && !this.requested.has(last[0] + 1)) ask(last[0] + 1, Math.min(this.liveTop, last[0] + 1 + GROW_ROWS));
+  }
+
+  /** Rows came: the word or the line that goes on in them takes them. */
+  private growSelection(): void {
+    const s = this.sel;
+    if (!s?.growing) return;
+    const { at, to } = s.growing;
+    s.unit = s.kind === 'word' ? this.wordBounds(at) : this.lineBounds(at[0]);
+    [s.anchor, s.head] = s.unit;
+    this.askToGrow();
+    if (to) this.extendTo(to);
+    this.allDirty = true;
+  }
+
+  /** A row is drawn anew: under a selection the first one that goes is what a person selected. */
+  private keepSelected(id: number, row: Row): void {
+    const o = this.sel?.all ? null : this.ordered();
+    if (o && id >= o.start[0] && id <= o.end[0] && !this.sel!.before?.has(id)) (this.sel!.before ??= new Map()).set(id, row);
+  }
+
+  /** What a person selected is not there any more: other text has been drawn in its place. */
+  selectionChanged(): boolean {
+    const before = this.sel?.before;
+    const o = before && this.ordered();
+    if (!o) return false;
+    for (const [id, row] of before) {
+      const from = id === o.start[0] || o.isBlock ? o.start[1] : 0;
+      const to = id === o.end[0] || o.isBlock ? o.end[1] : this.options.cols - 1;
+      const now = this.rowsById.get(id);
+      if (now && this.rowText(now, from, to) !== this.rowText(row, from, to)) return true;
+    }
+    return false;
+  }
+
   private cursorPos(): [number, number] {
     return [this.liveTop + this.cursor.row, this.cursor.col];
   }
@@ -1169,7 +1255,7 @@ export class RemoteScreen implements RenderSource {
     const held = [...this.rowsById.keys()];
     const first = this.oldest ?? (held.length ? Math.min(...held) : this.liveTop);
     const last = this.liveTop + this.options.rows - 1;
-    this.sel = { anchor: [first, 0], head: [last, this.options.cols - 1], kind: 'simple' };
+    this.sel = { anchor: [first, 0], head: [last, this.options.cols - 1], kind: 'simple', all: true };
     this.allDirty = true;
     this.emitUpdate();
   }
@@ -1260,13 +1346,31 @@ export class RemoteScreen implements RenderSource {
     const o = this.ordered();
     if (!o) return undefined;
     let out = '';
+    const cols = this.options.cols;
+    const columns = o.isBlock || this.altScreen;
+    let tabs = new Tabs();
+    // Where its tabs stand depends on the rows of the line above it. Its first row may be out of the view by now.
+    const head = this.rowsById.get(o.start[0]);
+    if (head && !columns) {
+      let first = o.start[0];
+      while (this.rowsById.get(first - 1)?.wrapped) first--;
+      for (let id = first; id < o.start[0]; id++) {
+        const gap = this.wrapGap(id);
+        this.rowText(this.rowsById.get(id)!, 0, cols - 1 - gap, false, false, tabs);
+        tabs.wrap(cols, gap);
+      }
+      if (o.start[1] > 0) this.rowText(head, 0, o.start[1] - 1, false, false, tabs);
+      tabs.passed = 0;
+    }
     for (let id = o.start[0]; id <= o.end[0]; id++) {
       const from = id === o.start[0] || o.isBlock ? o.start[1] : 0;
-      const to = id === o.end[0] || o.isBlock ? o.end[1] : this.options.cols - 1;
+      const to = id === o.end[0] || o.isBlock ? o.end[1] : cols - 1;
       const row = this.rowsById.get(id);
       const joins = !!row?.wrapped && id < o.end[0] && !o.isBlock;
-      const text = row ? this.rowText(row, from, joins ? to - this.wrapGap(id) : to, !joins) : '';
-      out += text;
+      const gap = joins ? this.wrapGap(id) : 0;
+      out += row ? this.rowText(row, from, to - gap, !joins, columns, tabs) : '';
+      if (joins) out += tabs.wrap(cols, gap);
+      else tabs = new Tabs();
       if (id < o.end[0] && !joins) out += '\n';
     }
     return out;
@@ -1290,9 +1394,17 @@ export class RemoteScreen implements RenderSource {
     return row.clusters?.get(col) ?? (cp === 0 ? ' ' : String.fromCodePoint(cp));
   }
 
-  private rowText(row: Row, from: number, to: number, trim = true): string {
+  /**
+   * A tab takes the blanks it passed with it. With `columns` it is a blank as they are: in a block, and on the alternate
+   * screen, whose programs write a text's tabs as blanks and move over blanks with tabs.
+   */
+  private rowText(row: Row, from: number, to: number, trim = true, columns = this.altScreen, tabs = new Tabs()): string {
     let text = '';
-    for (let col = from; col <= to && col < this.options.cols; col++) text += this.cellText(row, col);
+    for (let col = from; col <= to && col < this.options.cols; col++) {
+      const t = this.cellText(row, col);
+      if (columns) text += t === '\t' ? ' ' : t;
+      else if (!tabs.took(t, col)) text += t;
+    }
     return trim ? withoutEnd(text, ' ') : text;
   }
 
@@ -1307,7 +1419,7 @@ export class RemoteScreen implements RenderSource {
     const row = this.rowsById.get(id);
     if (!row) return 0;
     const t = this.cellText(row, this.isSpacer(id, col) ? col - 1 : col);
-    if (t === ' ' || t === '') return 0;
+    if (t === ' ' || t === '\t' || t === '') return 0;
     return this.separators.includes(t) || DRAWN_LINE.test(t) ? 1 : 2;
   }
 
@@ -1317,7 +1429,7 @@ export class RemoteScreen implements RenderSource {
     if (this.isSpacer(at[0], at[1])) at = [at[0], at[1] - 1];
     const cls = this.charClass(at[0], at[1]);
     // A separator is alone.
-    const reach = cls === 1 ? 0 : cols * 8;
+    const reach = cls === 1 ? 0 : cols * (cls === 2 ? WORD_ROWS : 8);
     let [sid, sc] = at;
     for (let guard = 0; guard < reach; guard++) {
       let pid = sid;
@@ -1365,9 +1477,9 @@ export class RemoteScreen implements RenderSource {
   /** The logical line (soft-wrapped rows joined) containing a row. */
   private lineBounds(id: number): [[number, number], [number, number]] {
     let s = id;
-    while (this.rowsById.get(s - 1)?.wrapped && id - s < 1000) s--;
+    while (this.rowsById.get(s - 1)?.wrapped && id - s < LINE_ROWS) s--;
     let e = id;
-    while (this.rowsById.get(e)?.wrapped && this.rowsById.has(e + 1) && e - id < 1000) e++;
+    while (this.rowsById.get(e)?.wrapped && this.rowsById.has(e + 1) && e - id < LINE_ROWS) e++;
     return [[s, 0], [e, this.options.cols - 1]];
   }
 
@@ -1569,6 +1681,13 @@ export class RemoteScreen implements RenderSource {
   /** The addresses that start in a line. With `join` one that fills it goes on in the rows below. */
   private matchUrls(line: LogicalLine, join: boolean): UrlHit[] {
     const hits: UrlHit[] = [];
+    // Whether a `**` was left open before a place of the line; the places come in their order. One behind a `/` opens
+    // nothing: it is a comment's or an address's.
+    let [open, next] = [false, line.text.indexOf('**')];
+    const bold = (from: number) => {
+      for (; next >= 0 && next < from; next = line.text.indexOf('**', next + 2)) if (open || line.text[next - 1] !== '/') open = !open;
+      return open;
+    };
     for (const m of line.text.matchAll(URL_RE)) {
       let raw = m[0];
       const from = m.index!;
@@ -1594,7 +1713,7 @@ export class RemoteScreen implements RenderSource {
       }
       // Part of an address is another address: none is better.
       if ((full && end.cut[1]) || raw.length > LINK_CHARS) continue;
-      const uri = bareAddress(withoutEmphasis(raw, line.text.slice(Math.max(0, from - 3), from)));
+      const uri = bareAddress(withoutEmphasis(raw, line.text.slice(Math.max(0, from - 3), from), () => bold(from)));
       if (uri.length <= 9) continue;
       const last = pos[uri.length - 1];
       hits.push({ start: pos[0], end: last, uri, ...(last[0] > line.rows[1] ? { joined: true } : {}) });

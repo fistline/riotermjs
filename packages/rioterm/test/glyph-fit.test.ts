@@ -208,6 +208,34 @@ describe('composition text', () => {
     expect(texts(ctx.take()).map(pick).sort()).toEqual(grid);
   });
 
+  it('goes on in the rows below where the grid ends, and up from its last row', () => {
+    const ctx = installRecordingContext();
+    fonts(ctx);
+    const parent = document.body.appendChild(document.createElement('div'));
+    const h = mountRemote(parent, { cols: 6, rows: 4, fontSize: 14, lineHeight: 1.2, autoFocus: false });
+    cleanups.push(() => (h.dispose(), parent.remove()));
+    const ta = parent.querySelector('textarea')!;
+    const { cellWidth: w, cellHeight: c } = h.renderer;
+    const comp = (type: string, data: string) => ta.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { data }));
+    const write = (row: number, text: string) => {
+      h.apply(wireFrame('snapshot', { cols: 6, rows: 4, cursor: cursorAt(row, 3), lines: [] }));
+      h.renderer.render();
+      ctx.take();
+      comp('compositionstart', '');
+      comp('compositionupdate', text);
+      const cells = texts(ctx.take()).map((d) => [d.args[0], Math.round(((d.args[1] as number) / w) * 2) / 2, Math.floor((d.args[2] as number) / c)]);
+      const st = parent.querySelector<HTMLCanvasElement>('span > canvas')!.style;
+      const out = { cells: cells.map(([t, x, y]) => [t, Math.floor(x as number), y]), left: parseFloat(st.left), top: parseFloat(st.top), caret: parseFloat(ta.style.top) };
+      comp('compositionend', '');
+      return out;
+    };
+    // Three columns left: the second character does not fit there.
+    const three = [['가', 3, 0], ['나', 0, 1], ['다', 2, 1], ['라', 4, 1], ['마', 0, 2]];
+    expect(write(0, '가나다라마')).toEqual({ cells: three, left: -3 * w, top: 0, caret: 2 * c });
+    expect(write(3, '가나다라마')).toEqual({ cells: three, left: -3 * w, top: -2 * c, caret: 3 * c });
+    expect(write(3, '가')).toMatchObject({ left: 0, top: 0, caret: 3 * c });
+  });
+
   it('is drawn on a canvas in the document: WebKit hides user-installed fonts from a detached one', () => {
     const { ctx, r } = screen(['']);
     const parent = document.body.appendChild(document.createElement('div'));

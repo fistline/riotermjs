@@ -72,7 +72,10 @@ export interface MountRemoteOptions extends CanvasRendererOptions {
    * answers from what it knows; `refreshLinks()` when it knows more.
    */
   findLink?: (text: string, at: number) => { uri: string; start: number; end: number } | undefined;
-  /** Clipboard writes go here (copy shortcut, copyOnSelect, copySelection()). Without it nothing is copied. */
+  /**
+   * Clipboard writes go here (copy shortcut, copyOnSelect, copySelection()). Without it nothing is copied. `text` is
+   * what the view holds of the selection, maybe nothing: see `screen.selectionHeld()`.
+   */
   onCopy?: (text: string, range: RowRange | null) => void;
   /** A collapsed fold's line was clicked (setFolds): the host opens it. */
   onFold?: (foldId: number, event: MouseEvent) => void;
@@ -200,7 +203,8 @@ function buttonOf(button: number): MouseButton | undefined {
   return button === 0 ? 'left' : button === 1 ? 'middle' : button === 2 ? 'right' : undefined;
 }
 
-const BUTTON_BIT = { left: 1, right: 2, middle: 4 };
+/** `buttons` bit of each `button`. */
+const BUTTON_BIT = [1, 4, 2, 8, 16];
 
 const NO_COLORS: ProgramColors = { type: 'colors', fg: null, bg: null, cursor: null, palette: {} };
 
@@ -208,6 +212,13 @@ const NO_COLORS: ProgramColors = { type: 'colors', fg: null, bg: null, cursor: n
 const EDGE_MS = 15;
 /** How long a `mouseup` may take after a move that says the button is up. */
 const RELEASE_MS = 100;
+/** A program that draws clears a row before it writes it: other text under a selection is there for two looks this far apart. */
+const CHANGED_MS = 150;
+/** The rows a selection goes on in come at once. Those that come later were asked for by something else. */
+const GROWN_MS = 2_000;
+/** On a Mac a swipe goes on by itself after the fingers have gone. It is over when nothing comes for so long; at the latest after the other. */
+const COAST_GAP_MS = 100;
+const COAST_MS = 2000;
 const EDGE_LINES = 10;
 const EDGE_LINES_PER_ROW = 30;
 const EDGE_LINES_MAX = 400;
@@ -358,18 +369,48 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   const copy = (): boolean => {
     if (!options.onCopy) return false;
     const text = screen.getSelection();
-    if (!text) return false;
-    options.onCopy(text, screen.selectionRange());
+    // None of it may be here any more: the VT has it.
+    if (!text && screen.selectionHeld()) return false;
+    options.onCopy(text ?? '', screen.selectionRange());
     return true;
   };
   const selected = () => {
     const text = options.onSelect && screen.getSelection();
-    if (text) options.onSelect!(text, screen.selectionRange());
+    if (options.onSelect && (text || !screen.selectionHeld())) options.onSelect(text ?? '', screen.selectionRange());
+  };
+  /** Tells of a selection once more, with the rows it goes on in, when they come soon. */
+  let grown: (() => void) | null = null;
+  const toBottom = () => {
+    // What is left of a swipe would take the view up again.
+    if (!screen.following && wheeling()) coasting = performance.now();
+    screen.scrollToBottom();
   };
   /** Input reached the program: the selection is stale and the reader returns to the bottom. */
   const afterInput = () => {
     screen.clearSelection();
-    if (options.scrollOnInput !== false) screen.scrollToBottom();
+    clicked = null;
+    if (options.scrollOnInput !== false) toBottom();
+  };
+
+  /** Where the last plain click was: Shift+click selects from there, however far the view went in between. */
+  let clicked: { epoch: number; rowId: number; col: number; sideRight: boolean } | null = null;
+
+  /** The last event of the wheel: when, which way, and whether it was the program's. */
+  let wheel = { at: -Infinity, down: false, taken: false };
+  /** Since when the rest of a swipe is dropped. */
+  let coasting: number | null = null;
+  const wheeling = () => isMac() && performance.now() - wheel.at < COAST_GAP_MS;
+  /** This event is the rest of a swipe that was for something else: the view before a key, the program before it ended. */
+  const coasts = (deltaY: number): boolean => {
+    if (deltaY === 0) return false;
+    const now = performance.now();
+    const before = wheel;
+    const going = wheeling() && deltaY > 0 === before.down;
+    wheel = { at: now, down: deltaY > 0, taken: screen.modes.wheelToProgram };
+    if (!going) coasting = null;
+    else if (before.taken !== wheel.taken) coasting = now;
+    if (coasting !== null && now - coasting > COAST_MS) coasting = null;
+    return coasting !== null;
   };
 
   // ---- keyboard / IME (owner)
@@ -401,7 +442,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     });
     container.appendChild(preedit.element);
     const overlay = preedit;
-    overlay.paint = (text) => renderer.paintText(text, theme.foreground, theme.background);
+    overlay.paint = (text, at) => renderer.paintPreedit(text, theme.foreground, theme.background, at);
 
     const handle = attachInput(
       textarea,
@@ -452,7 +493,7 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       {
         preedit(text) {
           // What is being written is not sent yet, so nothing has brought the view back to the live screen.
-          if (text && options.scrollOnInput !== false && !screen.scrollState().follow) screen.scrollToBottom();
+          if (text && options.scrollOnInput !== false && !screen.scrollState().follow) toBottom();
           overlay.place(overlay.caret(renderer.cursorRect()));
           overlay.show(text);
         },
@@ -493,10 +534,8 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
    * view shows lines the program has not: motion past them is clamped.
    */
   const programRow = (row: number) => Math.min(screen.options.rows - 1, screen.liveLineAt(row) ?? 0);
-  /** Button held while the program owns the pointer (null: none). */
-  let pressed: MouseButton | null = null;
-  /** A press went to the program: its release (and drag) do too, even without a button name. */
-  let programPress = false;
+  /** Buttons whose press was the program's, by `button`: their release and drag are too, also of one without a name there. */
+  const pressed = new Map<number, MouseButton | undefined>();
   let selecting = false;
   let moved = false;
   let pending: { rowId: number; col: number; sideRight: boolean; kind: 'simple' | 'block' } | null = null;
@@ -580,20 +619,28 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     stopEdge();
     selecting = false;
     pending = null;
-    if (!moved) return;
-    if (options.copyOnSelect) copy();
+    if (moved) made(!!options.copyOnSelect);
+  };
+  /** A selection was made. */
+  const made = (andCopy: boolean) => {
+    if (andCopy) copy();
     selected();
+    const until = performance.now() + GROWN_MS;
+    grown = screen.selectionGrows ? () => performance.now() < until && made(andCopy) : null;
   };
-  const releaseProgram = (e: MouseEvent) => {
+  const releaseProgram = (e: MouseEvent, buttons: number[]) => {
     heldAgain();
-    // X10 reports presses only.
-    if (pressed && screen.modes.mouse !== 'x10' && screen.modes.mouse !== 'none') {
-      const { col, row } = renderer.cellAt(e.clientX, e.clientY);
-      send({ type: 'mouse', action: { kind: 'release' }, button: pressed, col, row: programRow(row), mods: modsOf(e) });
+    const { col, row } = renderer.cellAt(e.clientX, e.clientY);
+    for (const b of buttons) {
+      const button = pressed.get(b);
+      pressed.delete(b);
+      // X10 reports presses only.
+      if (!button || screen.modes.mouse === 'x10' || screen.modes.mouse === 'none') continue;
+      send({ type: 'mouse', action: { kind: 'release' }, button, col, row: programRow(row), mods: modsOf(e) });
     }
-    pressed = null;
-    programPress = false;
   };
+  /** Buttons a move says are up. */
+  const letGo = (e: MouseEvent) => (selecting ? [0] : [...pressed.keys()]).filter((b) => !(e.buttons & (BUTTON_BIT[b] ?? 0)));
 
   on(container, 'mousedown', (e) => {
     if ((e.target as HTMLElement).dataset?.rioScrollbar) return;
@@ -601,14 +648,15 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     // What the pointer brings about (a paste, the program's own click) comes after what was being written.
     input?.settle();
     e.preventDefault();
+    // Another button during a drag that selects does nothing.
+    if (selecting && e.button !== 0) return;
     heldAgain();
     tellsButtons = e.buttons !== 0;
     const { col, row, sideRight } = renderer.cellAt(e.clientX, e.clientY);
     // A press on scrollback (a collapsed fold too) is the view's: the program has no such line.
     if (programOwns(e) && screen.liveLineAt(row) !== undefined) {
       const button = buttonOf(e.button);
-      programPress = true;
-      pressed = button ?? null;
+      pressed.set(e.button, button);
       if (button) send({ type: 'mouse', action: { kind: 'press' }, button, col, row: programRow(row), mods: modsOf(e) });
       return;
     }
@@ -616,12 +664,21 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     if (e.button === 2 || (e.button === 0 && e.ctrlKey && isMac() && linkModifier() !== 'ctrl')) {
       if (options.rightClickSelectsWord && !screen.selectionContains(row, col)) {
         screen.selectionBegin(row, col, 'word');
-        selected();
+        made(false);
       }
       return;
     }
     if (e.button !== 0) return;
+    grown = null;
     lastCell = `${row}:${col}:${sideRight}`;
+    const from = e.shiftKey && !screen.hasSelection() && screen.modes.mouse === 'none' ? clicked : null;
+    clicked = null;
+    if (from && from.epoch === screen.epoch && from.rowId >= screen.scrollRange().oldestRowId) {
+      screen.selectionBeginAt(from.rowId, from.col, 'simple', from.sideRight);
+      screen.selectionExtend(row, col, sideRight);
+      selecting = moved = true;
+      return;
+    }
     if (e.shiftKey && screen.hasSelection()) {
       screen.selectionExtend(row, col, sideRight);
       selecting = moved = true;
@@ -644,10 +701,9 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   on(win, 'mousemove', (ev) => {
     const e = ev as MouseEvent;
     lastPointer = { x: e.clientX, y: e.clientY };
-    const button = selecting ? 1 : pressed && pressed !== 'none' ? BUTTON_BIT[pressed] : 0;
-    if (tellsButtons && button && !(e.buttons & button)) {
+    if (tellsButtons && letGo(e).length > 0) {
       stopEdge();
-      released ??= setTimeout(() => (selecting ? endDrag() : releaseProgram(e)), RELEASE_MS);
+      released ??= setTimeout(() => (selecting ? endDrag() : releaseProgram(e, letGo(e))), RELEASE_MS);
       return;
     }
     heldAgain();
@@ -664,27 +720,30 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     // Motion only when the program asked for it: 'drag' while a button
     // is held, 'motion' always over the view (button 'none' if none held).
     const mode = screen.modes.mouse;
-    const wantsMotion = (mode === 'drag' && pressed !== null) || mode === 'motion';
-    if (owner && wantsMotion && (programPress || renderer.element.contains(e.target as Node))) {
+    // Of several buttons, the one pressed last.
+    const held = [...pressed.values()].filter((b) => b !== undefined).at(-1);
+    const wantsMotion = (mode === 'drag' && held !== undefined) || mode === 'motion';
+    if (owner && wantsMotion && (pressed.size > 0 || renderer.element.contains(e.target as Node))) {
       const { col, row } = renderer.cellAt(e.clientX, e.clientY);
       const key = `${row}:${col}`;
       if (key === lastCell) return;
       lastCell = key;
-      send({ type: 'mouse', action: { kind: 'move' }, button: pressed ?? 'none', col, row: programRow(row), mods: modsOf(e) });
+      send({ type: 'mouse', action: { kind: 'move' }, button: held ?? 'none', col, row: programRow(row), mods: modsOf(e) });
     }
   });
 
   on(win, 'mouseup', (ev) => {
     const e = ev as MouseEvent;
-    if (programPress) {
-      releaseProgram(e);
+    if (pressed.has(e.button)) {
+      releaseProgram(e, [e.button]);
       return;
     }
-    if (!selecting) return;
+    if (!selecting || e.button !== 0) return;
     if (released) dragTo(e);
     const press = pending;
     endDrag();
     if (!moved) {
+      if (press) clicked = { epoch: screen.epoch, ...press };
       // A click, not a drag: activate the link that was pressed. Output may have moved another one under the pointer.
       const { col, row } = press ? { col: press.col, row: screen.lineOf(press.rowId) } : renderer.cellAt(e.clientX, e.clientY);
       const fold = screen.foldLineAt(row);
@@ -734,7 +793,9 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       // Shift turns the wheel of a mouse sideways (macOS, GTK).
       const sideways = e.deltaY === 0 && e.shiftKey;
       const deltaY = sideways ? e.deltaX : e.deltaY;
-      const toProgram = owner && screen.modes.wheelToProgram && !e.shiftKey;
+      if (coasts(deltaY)) return;
+      // While a person selects, the wheel takes them to more of the text.
+      const toProgram = owner && screen.modes.wheelToProgram && !e.shiftKey && !selecting;
       const { wheelDeltaX, wheelDeltaY } = e as WheelEvent & { wheelDeltaX?: number; wheelDeltaY?: number };
       const notches = wheelNotches(sideways ? wheelDeltaX : wheelDeltaY, deltaY, e.deltaMode);
       const fast = fastHeld(e, options.fastScrollModifier ?? 'alt');
@@ -759,11 +820,13 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       // wheelToProgram covers mouse tracking and alternate scroll (alt
       // screen + 1007); the VT encodes either. Shift keeps the wheel local.
       // The alternate screen has no history here. With Shift the host may know who keeps it (tmux); it is no report.
-      if (toProgram || (owner && screen.altScreen && e.shiftKey)) {
+      if (toProgram || (owner && screen.altScreen && e.shiftKey && !selecting)) {
         const { col, row } = renderer.cellAt(e.clientX, e.clientY);
         send({ type: 'mouse', action: { kind: 'wheel', lines: whole }, button: 'none', col, row: programRow(row), mods: modsOf(e) });
       } else if (!screen.altScreen) {
         screen.scrollLines(whole);
+        // The pointer is over other text now.
+        if (selecting && !pending) extendDrag(e);
       }
     },
     { passive: false },
@@ -893,7 +956,22 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
   disposers.push(() => scaleSub.dispose());
   const observer = new ResizeObserver(refit);
   observer.observe(parent);
+  // Other text where a person selected: a copy would be of something they never saw selected.
+  let look: ReturnType<typeof setTimeout> | undefined;
+  const otherText = () => !selecting && screen.selectionChanged();
+  disposers.push(() => clearTimeout(look));
   const updateSub = screen.onUpdate(() => {
+    if (grown && !screen.selectionGrows) {
+      const tell = grown;
+      grown = null; // what hears of it may bring the next update
+      tell();
+    }
+    if (look === undefined && otherText()) {
+      look = setTimeout(() => {
+        look = undefined;
+        if (otherText()) screen.clearSelection();
+      }, CHANGED_MS);
+    }
     if (!owner) fitBox();
     updateScrollbar();
     a11y?.update();
@@ -1000,10 +1078,13 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
     setActiveMatch: (index, scroll, covered) => screen.setActiveMatch(index, scroll, covered),
     copySelection: copy,
     getSelection: () => screen.getSelection(),
-    selectAll: () => screen.selectAll(),
+    selectAll() {
+      grown = null;
+      screen.selectAll();
+    },
     clearSelection: () => screen.clearSelection(),
     scrollLines: (d) => screen.scrollLines(d),
-    scrollToBottom: () => screen.scrollToBottom(),
+    scrollToBottom: toBottom,
     scrollToRow: (id, align) => screen.scrollToRow(id, align),
     scrollState: () => screen.scrollState(),
     restoreScroll: (s) => screen.restoreScroll(s),
@@ -1014,9 +1095,8 @@ export function mountRemote(parent: HTMLElement, mountOptions: MountRemoteOption
       heldAgain();
       stopEdge();
       selecting = false;
-      pressed = null;
-      programPress = false;
-      pending = null;
+      pressed.clear();
+      pending = clicked = null;
       screen.forget();
       setColors(NO_COLORS);
     },

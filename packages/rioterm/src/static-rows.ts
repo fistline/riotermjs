@@ -10,7 +10,7 @@
 // transparent text. OSC 8 runs are <a data-uri> with no href: the host
 // decides what a click does (A9 — nothing here navigates).
 
-import { STYLE_BOLD, STYLE_DIM, STYLE_HIDDEN, STYLE_INVERSE, STYLE_ITALIC, STYLE_STRIKEOUT, STYLE_ANY_UNDERLINE } from './cells.js';
+import { STYLE_BOLD, STYLE_DIM, STYLE_HIDDEN, STYLE_INVERSE, STYLE_ITALIC, STYLE_STRIKEOUT, STYLE_ANY_UNDERLINE, Tabs } from './cells.js';
 import type { FontWeight } from './canvas.js';
 import { drawCellGlyph, isCellGlyph } from './cell-glyphs.js';
 import { fontOf, GlyphFitter, measureCell, type CellFont, type CellMetrics } from './glyph-fit.js';
@@ -49,8 +49,22 @@ function blankAt(next: WireRun | undefined, col: number): boolean {
 /** Signs in a row: programming fonts join some of them (-> != ===). */
 const LIGATURE = /([!-/:-@[-`{-~]{2,})/;
 
+/** A tab and the blanks it passed are one character: those cells, from `col` on, lose their text. */
+function joinTabs(cells: Array<[string, number]>, col: number, tabs: Tabs): void {
+  for (const cell of cells) {
+    if (tabs.took(cell[0], col)) cell[0] = '';
+    col += cell[1];
+  }
+}
+
+/** The columns of a wrapped row whose text ends at `used`: without the last one when the next row's first character did not fit there. */
+function gapAt(cols: number, used: number, next: WireLine): 0 | 1 {
+  const first = next.runs.find((run) => run.x === 0);
+  return used < cols && first && runCells(first)?.[0]?.[1] === 2 ? 1 : 0;
+}
+
 /** A line as cells: [text, width] per column start, blanks filling gaps between runs. */
-function lineCells(line: WireLine): Array<[string, number]> {
+function lineCells(line: WireLine, tabs: Tabs): Array<[string, number]> {
   const out: Array<[string, number]> = [];
   let col = 0;
   for (const run of [...line.runs].sort((a, b) => a.x - b.x)) {
@@ -60,6 +74,7 @@ function lineCells(line: WireLine): Array<[string, number]> {
       col += cell[1];
     }
   }
+  joinTabs(out, 0, tabs);
   return out;
 }
 
@@ -236,7 +251,7 @@ function fillRun(
   let count = 0;
   let place: (text: string, cells: number, kind: string) => Node = () => document.createTextNode('');
   const flush = () => {
-    if (text) parent.appendChild(place(text, count, kind));
+    if (count) parent.appendChild(place(text, count, kind));
     kind = text = '';
     count = 0;
   };
@@ -253,6 +268,15 @@ function fillRun(
     const cp = char.codePointAt(0) ?? 32;
     const wide = width === 2;
     const single = char.length === (cp > 0xffff ? 2 : 1);
+    if (char === '\t' || char === '') {
+      // The browser would take the tab to a stop of its own.
+      add('tab', char, width, (t, n) => {
+        const el = box(n, cell, t);
+        el.style.overflow = 'hidden';
+        return el;
+      });
+      return;
+    }
     if (!fitter) {
       if (wide) add(`box ${i}`, char, width, (t, n) => box(n, cell, t));
       else add('text', char, width, plain);
@@ -391,8 +415,11 @@ function render(parent: HTMLElement, frame: WireFrame, theme: Theme, colors: Col
   const sheet: Sheet = { grid, shapes: new Map(), models: new Map() };
   let widest = 0;
   const rows: HTMLElement[] = [];
+  const cols = frame.cols;
+  const follows = (i: number): WireLine | undefined => (lines[i].wrapped && lines[i + 1]?.id === lines[i].id + 1 ? lines[i + 1] : undefined);
 
-  for (const line of lines) {
+  let tabs = new Tabs();
+  for (const [n, line] of lines.entries()) {
     const row = document.createElement('div');
     row.dataset.rowId = String(line.id);
     if (line.wrapped) row.dataset.wrapped = '';
@@ -401,11 +428,17 @@ function render(parent: HTMLElement, frame: WireFrame, theme: Theme, colors: Col
     let col = 0;
     const runs = [...line.runs].sort((a, b) => a.x - b.x);
     runs.forEach((run, i) => {
-      if (run.x > col) row.appendChild(document.createTextNode(' '.repeat(run.x - col)));
+      if (run.x > col) {
+        let ofTab = 0;
+        for (let c = col; c < run.x; c++) if (tabs.took(' ', c)) ofTab++;
+        if (ofTab) row.appendChild(box(ofTab, cell));
+        row.appendChild(document.createTextNode(' '.repeat(run.x - col - ofTab)));
+      }
       col = Math.max(col, run.x);
       // Most output is ASCII, which every primary font has.
-      const ascii = !run.widths && /^[ -~]*$/.test(run.text);
+      const ascii = !run.widths && !tabs.passed && /^[ -~]*$/.test(run.text);
       const cells = ascii ? [] : (runCells(run) ?? []);
+      joinTabs(cells, col, tabs);
       const width = ascii ? run.text.length : cells.reduce((n, [, w]) => n + w, 0);
       const flags = packFlags(run.flags);
       const inverse = (flags & STYLE_INVERSE) !== 0;
@@ -449,29 +482,40 @@ function render(parent: HTMLElement, frame: WireFrame, theme: Theme, colors: Col
     });
     widest = Math.max(widest, col);
     rows.push(row);
+    const next = follows(n);
+    if (next) {
+      const gap = gapAt(cols, col, next);
+      for (; col < cols - gap; col++) tabs.took(' ', col);
+      tabs.wrap(cols, gap);
+    }
+    else tabs = new Tabs();
   }
   // One cell more: a symbol may use the blank after it.
   const width = Math.max(widest, Math.min(widest + 1, frame.cols)) * cell.cellWidth;
   element.append(...(rows.length > LONG ? pieces(rows, cell, width) : rows));
   parent.appendChild(element);
 
-  const cols = frame.cols;
   return {
     element,
     text() {
       let out = '';
+      let tabs = new Tabs();
       lines.forEach((line, i) => {
-        const cells = lineCells(line);
-        const next = lines[i + 1];
-        const joins = !!line.wrapped && next !== undefined && next.id === line.id + 1;
+        const cells = lineCells(line, tabs);
+        const next = follows(i);
         let t = cells.map(([c]) => c).join('');
-        if (joins) {
+        if (next) {
           // A wrapped row runs to its last column; trailing blanks are text.
           const used = cells.reduce((n, [, w]) => n + w, 0);
-          t += ' '.repeat(Math.max(0, cols - used));
-        } else t = t.replace(/ +$/, '');
+          const gap = gapAt(cols, used, next);
+          for (let col = used; col < cols - gap; col++) if (!tabs.took(' ', col)) t += ' ';
+          t += tabs.wrap(cols, gap);
+        } else {
+          t = t.replace(/ +$/, '');
+          tabs = new Tabs();
+        }
         out += t;
-        if (next !== undefined && !joins) out += '\n';
+        if (!next && i < lines.length - 1) out += '\n';
       });
       return out;
     },

@@ -120,7 +120,7 @@ export async function open(
     // Measured again in the document: WebKit hides user-installed fonts from a detached canvas.
     renderer.setFont({});
     preedit.setStyle({ font: renderer.fontCss, lineHeight: renderer.cellHeight });
-    preedit.paint = (text) => renderer.paintText(text, renderer.theme.foreground, renderer.theme.background);
+    preedit.paint = (text, at) => renderer.paintPreedit(text, renderer.theme.foreground, renderer.theme.background, at);
   }
 
   const disposers: Array<() => void> = [];

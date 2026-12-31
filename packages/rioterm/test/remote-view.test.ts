@@ -15,6 +15,7 @@ import {
   RemoteScreen,
   defaultTheme,
   mountRemote,
+  renderStaticRows,
   type MountRemoteOptions,
   type RemoteHandle,
   type WireFrame,
@@ -50,6 +51,17 @@ afterEach(() => {
   for (const c of cleanups.splice(0)) c();
   seq = 1;
 });
+
+function onAMac() {
+  const desc = Object.getOwnPropertyDescriptor(globalThis.navigator, 'platform');
+  Object.defineProperty(globalThis.navigator, 'platform', { value: 'MacIntel', configurable: true });
+  cleanups.push(() => (desc ? Object.defineProperty(globalThis.navigator, 'platform', desc) : delete (globalThis.navigator as unknown as Record<string, unknown>).platform));
+}
+
+function fakeTime() {
+  vi.useFakeTimers();
+  cleanups.push(() => vi.useRealTimers());
+}
 
 /** happy-dom has no `wheelDelta`. */
 const wheelDeltas = (init: object) => Object.fromEntries(Object.entries(init).filter(([k]) => k.startsWith('wheelDelta')));
@@ -123,6 +135,38 @@ describe('per-view selection', () => {
     mouse('mousedown', 0, 7, { button: 2 }); // in the selection
     h.selectAll(); // the host's own
     expect(told).toEqual(['hello', 'world']);
+  });
+
+  it('tells it again when the rows came in which it goes on', () => {
+    const told: number[] = [];
+    let ask: [number, number] = [0, 0];
+    const { h, mouse } = mount({ onSelect: (t) => told.push(t.length), requestRows: (from, n) => (ask = [from, n]) });
+    const row = (id: number) => lineAt(id, Math.max(0, id - 10), 'y'.repeat(COLS), id < 13);
+    h.apply(snapshot(10, [], { lines: [10, 11, 12, 13].map(row) }));
+    mouse('mousedown', 0, 0, { detail: 2 });
+    mouse('mouseup', 0, 0);
+    expect(told).toEqual([4 * COLS]);
+    h.apply(wireFrame('rows', { cols: COLS, lines: Array.from({ length: ask[1] }, (_, i) => row(ask[0] + i)) }));
+    expect(told).toEqual([4 * COLS, 14 * COLS]);
+    h.apply(damage(10, []));
+    expect(told).toHaveLength(2);
+  });
+
+  it.each([
+    ['of a selection that is no more', (h: RemoteHandle) => h.selectAll()],
+    ['a minute later', () => void vi.advanceTimersByTime(60_000)],
+  ])('but not %s', (_when, act) => {
+    fakeTime();
+    const told: string[] = [];
+    let ask: [number, number] = [0, 0];
+    const { h, mouse } = mount({ onSelect: (t) => told.push(t), requestRows: (from, n) => (ask = [from, n]) });
+    const row = (id: number) => lineAt(id, Math.max(0, id - 10), 'y'.repeat(COLS), id < 13);
+    h.apply(snapshot(10, [], { lines: [10, 11, 12, 13].map(row) }));
+    mouse('mousedown', 0, 0, { detail: 2 });
+    mouse('mouseup', 0, 0);
+    act(h);
+    h.apply(wireFrame('rows', { cols: COLS, lines: Array.from({ length: ask[1] }, (_, i) => row(ask[0] + i)) }));
+    expect(told).toHaveLength(1);
   });
 
   it('drag selects; a plain click selects nothing and clears', () => {
@@ -266,7 +310,217 @@ describe('per-view selection', () => {
 
 // ------------------------------------------------------------ links
 
+describe('what a selection holds', () => {
+  const select = ({ mouse }: ReturnType<typeof mount>, from: [number, number], to: [number, number], init: MouseEventInit = {}) => {
+    mouse('mousedown', ...from, init);
+    mouse('mousemove', ...to, init);
+    mouse('mouseup', ...to, init);
+  };
+
+  it('a tab is copied with the blanks it passed; as columns where those count', () => {
+    const v = mount();
+    v.h.apply(snapshot(0, ['a\t      b\t  c', '\tall:   x', '', '']));
+    select(v, [0, 0], [0, 19]);
+    expect(v.h.getSelection()).toBe('a\tb\tc');
+    select(v, [0, 3], [1, 19]);
+    expect(v.h.getSelection()).toBe('     b\tc\n\tall:   x');
+    select(v, [0, 0], [1, 9], { altKey: true });
+    expect(v.h.getSelection()).toBe('a       b\n all:   x');
+    v.mouse('mousedown', 0, 0, { detail: 2 });
+    v.mouse('mouseup', 0, 0);
+    expect(v.h.getSelection()).toBe('a');
+    // Written where the line was longer: `delta` stood at 32, and 30 letters before the other tab.
+    const wrapped = (rows: string[]) => {
+      v.h.apply(snapshot(0, [], { epoch: 9, lines: rows.map((s, i) => lineAt(i, i, s, i === 0)) }));
+      select(v, [0, 0], [1, 19]);
+      return v.h.getSelection();
+    };
+    expect(wrapped(['x'.repeat(20), 'yyyy\t       z'.slice(0, 13), '', ''])).toBe(`${'x'.repeat(20)}yyyy\tz`);
+    // Any line that a narrower window broke, with wide characters that do not fit at the end of a row.
+    let random = 7;
+    const pick = (n: number) => (random = (random * 48271) % 2147483647) % n;
+    const words = ['the end', 'word', 'a', 'x1', '한', '글자', '값은 이것'];
+    for (let round = 0; round < 600; round++) {
+      let line = '';
+      for (let i = pick(8) + 1; i > 0; i--) line += words[pick(words.length)] + '\t'.repeat(pick(3) + 1);
+      line += '끝z';
+      const cols = 9 + pick(round % 2 ? 12 : 60);
+      const rows = [''];
+      let [at, used] = [0, 0];
+      const put = (c: string, w: number) => {
+        if (used + w > cols) {
+          rows.push('');
+          used = 0;
+        }
+        rows[rows.length - 1] += c;
+        used += w;
+        at += w;
+      };
+      for (const c of line) {
+        put(c, c >= '가' ? 2 : 1);
+        if (c === '\t') while (at % 8) put('_', 1);
+      }
+      // The VT sends no blanks at the end of a row that nobody wrote.
+      const lines = rows.map((r, i) => lineAt(i, i, r.replace(/_+$/, '').replaceAll('_', ' '), i < rows.length - 1));
+      const screen = new RemoteScreen(cols, rows.length);
+      screen.apply(wireFrame('snapshot', { cols, rows: rows.length, lines }));
+      screen.selectAll();
+      expect(screen.getSelection(), `${cols} columns`).toBe(line);
+      const block = renderStaticRows(document.createElement('div'), wireFrame('rows', { cols, lines }));
+      expect(block.text(), `${cols} columns`).toBe(line);
+    }
+    // A program that shows a file writes its tabs as blanks, and moves over blanks with tabs.
+    v.h.apply(snapshot(0, ['a\t      b', '', '', ''], { epoch: 1, altScreen: true }));
+    select(v, [0, 0], [0, 19]);
+    expect(v.h.getSelection()).toBe('a       b');
+    // There a tab adds nothing where a wide character did not fit.
+    const alt = new RemoteScreen(12, 2);
+    alt.apply(wireFrame('snapshot', { cols: 12, rows: 2, altScreen: true, lines: [lineAt(0, 0, 'a\t  efghijk', true), lineAt(1, 1, '한z')] }));
+    alt.selectionBegin(0, 4);
+    alt.selectionUpdate(1, 11);
+    expect(alt.getSelection()).toBe('efghijk한z');
+  });
+
+  it('is copied by what is still here when its first row has gone out of the view', () => {
+    const copied: unknown[] = [];
+    const v = mount({ onCopy: (...told) => copied.push(told) });
+    const rows = (top: number) => [0, 1, 2, 3].map((i) => `row ${top + i}`);
+    v.h.apply(snapshot(0, rows(0)));
+    select(v, [1, 4], [2, 4]);
+    expect(v.h.getSelection()).toBe('1\nrow 2');
+    for (let top = 1; top < 60; top++) v.h.apply(damage(top, rows(top)));
+    expect(v.h.screen.selectionRange()).not.toBeNull();
+    expect(v.h.screen.selectionHeld()).toBe(false);
+    expect(() => v.h.getSelection()).not.toThrow();
+    // Nothing of it is here: the host is told all the same, and asks the VT.
+    v.h.apply(snapshot(0, rows(0), { epoch: 1 }));
+    seq = 1;
+    select(v, [1, 4], [1, 4]);
+    for (let top = 1; top < 60; top++) v.h.apply(damage(top, rows(top), { epoch: 1 }));
+    expect(v.h.getSelection()).toBe('');
+    expect(v.h.copySelection()).toBe(true);
+    expect(copied.at(-1)).toEqual(['', { start: { rowId: 1, col: 4 }, end: { rowId: 1, col: 4 }, block: false }]);
+  });
+
+  it('is given up when other text is drawn in its place, not when the same is or during a drag', () => {
+    fakeTime();
+    const v = mount();
+    const draw = (top: number, rows: string[]) => {
+      v.h.apply(damage(top, rows));
+      vi.advanceTimersByTime(400);
+      return v.h.getSelection();
+    };
+    v.h.apply(snapshot(0, ['one', 'two', 'three', '']));
+    select(v, [1, 0], [1, 2]);
+    expect(draw(0, ['ONE', 'two   ', 'four', ''])).toBe('two');
+    // Cleared and written again.
+    v.h.apply(damage(0, ['', '', '', '']));
+    expect(draw(0, ['ONE', 'two', 'four', ''])).toBe('two');
+    expect(draw(2, ['four', '', 'x', ''])).toBe('two');
+    v.h.selectAll();
+    expect(draw(2, ['five', '', 'x', ''])).toContain('five');
+    v.mouse('mousedown', 0, 0);
+    v.mouse('mousemove', 0, 3);
+    expect(draw(2, ['six!', '', 'x', ''])).toBe('six!');
+    v.mouse('mousemove', 0, 2);
+    v.mouse('mouseup', 0, 2);
+    expect(draw(2, ['six?', '', 'x', ''])).toBe('six');
+    expect(draw(2, ['new', '', 'x', ''])).toBeUndefined();
+  });
+
+  it('a word and a line are whole, also in rows this view has not', () => {
+    const rows = ['x '.padEnd(COLS, '-'), ...Array(900).fill('y'.repeat(COLS)), 'end of it', 'last', '', '', ''];
+    const line = (id: number) => lineAt(id, 0, rows[id], id <= 900);
+    const asked: Array<[number, number]> = [];
+    const { h, mouse } = mount({ requestRows: (from, n) => asked.push([from, n]) });
+    const top = rows.length - ROWS;
+    const answer = () => {
+      while (asked.length) {
+        const [from, n] = asked.shift()!;
+        // Output comes in between.
+        h.apply(damage(top, []));
+        h.apply(wireFrame('rows', { cols: COLS, lines: Array.from({ length: n }, (_, i) => line(from + i)) }));
+        h.renderer.render();
+      }
+    };
+    h.apply(snapshot(top, rows.slice(top)));
+    h.scrollToRow(500, 'top');
+    h.renderer.render();
+    answer();
+    const ends = () => {
+      const { start, end } = h.screen.selectionRange()!;
+      return [start.rowId, start.col, end.rowId, end.col];
+    };
+    mouse('mousedown', 1, 5, { detail: 2 });
+    mouse('mouseup', 1, 5);
+    answer();
+    expect(ends()).toEqual([0, 2, 901, 2]);
+    mouse('mousedown', 1, 5, { detail: 3 });
+    mouse('mouseup', 1, 5);
+    answer();
+    expect(ends()).toEqual([0, 0, 901, COLS - 1]);
+  });
+
+  it('Shift+click selects from the last click, however far the view went, until a key is pressed', () => {
+    const { h, mouse } = mount({ scrollbar: false });
+    h.apply(snapshot(50, ['abcdef', 'b', 'c', 'd']));
+    const click = (row: number, col: number, init: MouseEventInit = {}) => {
+      mouse('mousedown', row, col, init);
+      mouse('mouseup', row, col, init);
+    };
+    click(0, 2);
+    h.scrollLines(20);
+    click(1, 3, { shiftKey: true });
+    expect(h.screen.selectionRange()).toMatchObject({ start: { rowId: 31, col: 4 }, end: { rowId: 50, col: 1 } });
+    h.scrollToBottom();
+    click(0, 2);
+    document.querySelector('textarea')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
+    click(1, 3, { shiftKey: true });
+    expect(h.screen.hasSelection()).toBe(false);
+  });
+});
+
 describe('a drag', () => {
+  it('goes on while the wheel turns, also in a program that takes the wheel; another button does nothing', () => {
+    const { h, mouse, sent } = mount({ macOptionClickForcesSelection: true, rightClickSelectsWord: true });
+    h.apply(snapshot(50, ['a', 'b', 'c', 'd'], { modes: modes({ mouse: 'drag', wheelToProgram: true }) }));
+    const wheel = (up: number) => mouse('wheel', 1, 3, { deltaY: -up, deltaMode: WheelEvent.DOM_DELTA_LINE } as WheelEventInit);
+    mouse('mousedown', 2, 0, { shiftKey: true, clientX: 1 });
+    // Pressed, not moved: a click so far.
+    wheel(1);
+    expect(h.screen.hasSelection()).toBe(false);
+    mouse('mousemove', 1, 3);
+    wheel(10);
+    expect(h.screen.selectionRange()).toMatchObject({ start: { rowId: 40 }, end: { rowId: 51 } });
+    mouse('mousedown', 0, 0, { button: 2 });
+    mouse('mouseup', 0, 0, { button: 2 });
+    mouse('mousemove', 0, 3);
+    expect(h.screen.selectionRange()).toMatchObject({ start: { rowId: 39 }, end: { rowId: 51 } });
+    mouse('mouseup', 0, 3);
+    expect(sent.filter((e) => e.type === 'mouse')).toEqual([]);
+  });
+
+  it('a program hears of each button that goes up', () => {
+    fakeTime();
+    const { h, mouse, sent } = mount();
+    h.apply(snapshot(0, ['a', 'b', 'c', 'd'], { modes: modes({ mouse: 'drag' }) }));
+    const heard = () => sent.splice(0).flatMap((e) => (e.type === 'mouse' ? [`${e.action.kind} ${e.button}`] : []));
+    mouse('mousedown', 0, 0);
+    mouse('mousedown', 0, 0, { button: 2 });
+    mouse('mousemove', 0, 2);
+    mouse('mouseup', 0, 2);
+    mouse('mousemove', 0, 4);
+    mouse('mouseup', 0, 4, { button: 2 });
+    expect(heard()).toEqual(['press left', 'press right', 'move right', 'release left', 'move right', 'release right']);
+    // One of them where no event told.
+    mouse('mousedown', 0, 0);
+    mouse('mousedown', 0, 0, { button: 2 });
+    mouse('mousemove', 0, 2, { buttons: 2 });
+    vi.advanceTimersByTime(200);
+    mouse('mouseup', 0, 2, { button: 2 });
+    expect(heard()).toEqual(['press left', 'press right', 'release left', 'release right']);
+  });
+
   const px = (h: RemoteHandle, col: number) => ({ clientX: col * h.renderer.cellWidth });
 
   it('takes a cell once the pointer is past its middle, both ways, also in a block and a wide character', () => {
@@ -526,6 +780,16 @@ describe('links', () => {
       ['https://e.org/a에서는 안 됩니다', 'https://e.org/a'],
       ['https://e.org/a입니다.', 'https://e.org/a'],
       ['「https://e.org/a」を開く', 'https://e.org/a'],
+      ['https://e.org/a¬', 'https://e.org/a'],
+      ['https://e.org/a↵', 'https://e.org/a'],
+      ['https://e.org/a→https://e.org/b', 'https://e.org/a'],
+      ['**See https://e.org/a**.', 'https://e.org/a'],
+      ['(**See https://e.org/a**)', 'https://e.org/a'],
+      ['**See https://e.org/a**입니다', 'https://e.org/a'],
+      ['https://e.org/**', 'https://e.org/**'],
+      ['**a** https://e.org/**', 'https://e.org/**'],
+      ['/** all of https://e.org/** */', 'https://e.org/**'],
+      ['https://e.org/*', 'https://e.org/*'],
       ['见 https://e.org/a，然后', 'https://e.org/a'],
       // Hangul that is the address's own stays.
       ['https://ko.e.org/wiki/한국', 'https://ko.e.org/wiki/한국'],
@@ -535,6 +799,14 @@ describe('links', () => {
       ['https://한국.kr/a?q=가', 'https://한국.kr/a?q=가'],
     ] as const) {
       expect(at(line), line).toBe(uri);
+    }
+    const last = (line: string) => (at(line), h.screen.linkAt(0, line.lastIndexOf('http') + 1)?.uri);
+    for (const [line, uri] of [
+      ['**A: https://a.org/** and **B: https://b.org/**', 'https://b.org/'],
+      ['**A: https://a.org/x/**, **B: https://b.org/y**', 'https://b.org/y'],
+      ['**A: https://a.org/** (see https://b.org/**)', 'https://b.org/**'],
+    ] as const) {
+      expect(last(line), line).toBe(uri);
     }
   });
 });
@@ -792,6 +1064,42 @@ describe('input events a view sends', () => {
     h.apply(snapshot(0, ['vim', '', '', ''], { seq: 2, epoch: 1, altScreen: true, modes: modes({ mouse: 'click', wheelToProgram: true }) }));
     sideways({ shiftKey: true });
     expect(sent).toMatchObject([{ type: 'mouse', action: { kind: 'wheel', lines: 5 }, mods: { shift: true } }]);
+  });
+
+  it('wheel: the rest of a swipe does not take the view up again after a key, nor go to another program', () => {
+    fakeTime();
+    onAMac();
+    const { h, sent, mouse } = mount();
+    const swipe = (times: number, dir = -1) => {
+      for (let i = 0; i < times; i++) {
+        mouse('wheel', 0, 0, { deltaY: dir, deltaMode: WheelEvent.DOM_DELTA_LINE } as WheelEventInit);
+        vi.advanceTimersByTime(16);
+      }
+      return h.screen.displayOffset();
+    };
+    h.apply(snapshot(500, ['a', 'b', 'c', 'd']));
+    expect(swipe(5)).toBe(5);
+    document.querySelector('textarea')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
+    expect(swipe(20)).toBe(0);
+    vi.advanceTimersByTime(150);
+    expect(swipe(5)).toBe(5);
+    sent.length = 0;
+    h.apply(damage(500, ['a', 'b', 'c', 'd'], { modes: modes({ mouse: 'click', wheelToProgram: true }) }));
+    expect([swipe(5), sent.length]).toEqual([5, 0]);
+    // The other way is another swipe.
+    expect([swipe(3, 1), sent.length]).toEqual([5, 3]);
+    // A syllable that is only being written, and a key the host sends itself.
+    vi.advanceTimersByTime(150);
+    h.apply(damage(500, ['a', 'b', 'c', 'd'], { modes: modes({}) }));
+    expect(swipe(5)).toBe(10);
+    const textarea = document.querySelector('textarea')!;
+    textarea.value = 'ㅎ';
+    textarea.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: 'ㅎ' }));
+    expect(swipe(5)).toBe(0);
+    vi.advanceTimersByTime(150);
+    expect(swipe(5)).toBe(5);
+    h.scrollToBottom();
+    expect(swipe(5)).toBe(0);
   });
 
   it('wheel: a notch of a mouse is one report or three lines, however many pixels it is; a touchpad goes by pixels', () => {

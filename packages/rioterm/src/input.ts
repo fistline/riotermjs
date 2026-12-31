@@ -402,6 +402,14 @@ const ECHO_MS = 500;
 
 type CellRect = { x: number; y: number; height: number };
 
+/** A composition as a picture: its place from the cell it is written at, and how far below that cell its last row is (px). */
+export interface PreeditPicture {
+  picture: HTMLCanvasElement;
+  left: number;
+  top: number;
+  end: number;
+}
+
 /**
  * Cells a program's echo of `text` advances the cursor, or null when that is
  * not certain (controls, combining marks, emoji, ambiguous width): then the
@@ -462,7 +470,7 @@ export class PreeditOverlay {
   /** The painted cursor cell (container px). Set by the mount; read when a prediction expires. */
   cursor: () => CellRect | undefined = () => undefined;
   /** Picture of the preedit, drawn like committed text. Set by the mount; without it the text is shown in the page font. */
-  paint: ((text: string) => HTMLCanvasElement | undefined) | undefined;
+  paint: ((text: string, at: { x: number; y: number }) => PreeditPicture | undefined) | undefined;
 
   constructor(
     private textarea: HTMLTextAreaElement,
@@ -605,19 +613,26 @@ export class PreeditOverlay {
   }
 
   show(text: string | null): void {
+    // The candidates open under the row that is being written.
+    const ends = (below: number) => {
+      const top = `${this.placed.y + below}px`;
+      if (this.textarea.style.top !== top && !Number.isNaN(this.placed.y)) this.textarea.style.top = top;
+    };
     if (text === null || text === '') {
+      ends(0);
       this.element.style.display = 'none';
       this.element.textContent = '';
       return;
     }
     this.element.textContent = text;
     this.element.style.display = '';
-    const picture = this.paint?.(text);
-    this.element.style.visibility = picture ? 'hidden' : '';
-    if (!picture) return;
+    const drawn = this.paint?.(text, this.placed);
+    this.element.style.visibility = drawn ? 'hidden' : '';
+    ends(drawn?.end ?? 0);
+    if (!drawn) return;
     // The text stays (hidden) as the content; the picture lies over it.
-    Object.assign(picture.style, { position: 'absolute', left: '0', top: '0', visibility: 'visible' });
-    this.element.appendChild(picture);
+    Object.assign(drawn.picture.style, { position: 'absolute', left: `${drawn.left}px`, top: `${drawn.top}px`, visibility: 'visible' });
+    this.element.appendChild(drawn.picture);
   }
 
   dispose(): void {

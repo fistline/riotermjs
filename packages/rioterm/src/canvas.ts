@@ -20,6 +20,7 @@ import {
 import { drawCellGlyph, isCellGlyph } from './cell-glyphs.js';
 import { GlyphAtlas, type GlyphAtlasStats, type GlyphSlot } from './glyph-atlas.js';
 import { fontOf, GlyphFitter, isWideCodepoint, measureCell, type GlyphFit } from './glyph-fit.js';
+import type { PreeditPicture } from './input.js';
 import type { Overlay, OverlaySource } from './overlay.js';
 import { ColorResolver, defaultTheme, themeExtra, type Theme } from './theme.js';
 
@@ -1041,36 +1042,64 @@ export class CanvasRenderer {
     if (alpha !== 1) ctx.globalAlpha = 1;
   }
 
+  /** A composition written at a cell (px), as {@link PreeditOverlay} takes it. It goes on in the rows below, and moves up from the last one. */
+  paintPreedit(text: string, foreground: string, background: string, at: { x: number; y: number }): PreeditPicture | undefined {
+    const { cols, rows } = this.term.options;
+    const col = Math.round(at.x / this.cellWidth);
+    const picture = this.paintText(text, foreground, background, col, cols);
+    if (!picture) return undefined;
+    const more = Math.round(parseFloat(picture.style.height) / this.cellHeight) - 1;
+    const row = Math.round(at.y / this.cellHeight);
+    const up = Math.max(0, Math.min(row, row + more - rows + 1));
+    return { picture, left: more ? -col * this.cellWidth : 0, top: -up * this.cellHeight, end: (more - up) * this.cellHeight };
+  }
+
   /**
    * Text that is not in the grid (an IME composition), drawn as the grid
-   * would draw it: undefined when it has nothing to draw.
+   * would draw it: undefined when it has nothing to draw. What does not fit
+   * into a grid of `limit` columns from `start` on goes on in more rows; the
+   * picture is of whole rows then.
    */
-  paintText(text: string, foreground: string, background: string): HTMLCanvasElement | undefined {
+  paintText(text: string, foreground: string, background: string, start = 0, limit = Infinity): HTMLCanvasElement | undefined {
     const clusters = Array.from(new Intl.Segmenter().segment(text), ({ segment }) => ({
       text: segment,
       wide: isWideCodepoint(segment.codePointAt(0)!) || /^\p{Emoji_Presentation}/u.test(segment),
     }));
-    const cols = clusters.reduce((n, c) => n + (c.wide ? 2 : 1), 0);
+    let cols = clusters.reduce((n, c) => n + (c.wide ? 2 : 1), 0);
     if (!cols) return undefined;
+    /** Each row's first and last column. */
+    const spans = [[0, 0]];
+    const places = clusters.map(({ wide }) => {
+      const width = wide ? 2 : 1;
+      let span = spans[spans.length - 1];
+      if (start + cols > limit && (spans.length === 1 ? start : 0) + span[1] + width > limit) spans.push((span = [0, 0]));
+      span[1] += width;
+      return { col: span[1] - width, row: spans.length - 1 };
+    });
+    const folded = spans.length > 1;
+    if (folded) {
+      cols = limit;
+      spans[0] = [start, start + spans[0][1]];
+      for (const p of places) if (p.row === 0) p.col += start;
+    }
     const canvas = document.createElement('canvas');
     canvas.style.display = 'none';
     this.element.append(canvas); // in the document while it is drawn: see GlyphFitter
     const { dpr, cellWidth: cw, cellHeight: ch } = this;
     canvas.width = Math.round(cols * cw * dpr);
-    canvas.height = Math.round(ch * dpr);
-    Object.assign(canvas.style, { width: `${cols * cw}px`, height: `${ch}px` });
+    canvas.height = Math.round(spans.length * ch * dpr);
+    Object.assign(canvas.style, { width: `${cols * cw}px`, height: `${spans.length * ch}px` });
     const ctx = canvas.getContext('2d')!;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = background;
-    ctx.fillRect(0, 0, cols * cw, ch);
-    let col = 0;
-    for (const { text: t, wide } of clusters) {
+    spans.forEach(([from, to], row) => ctx.fillRect(from * cw, row * ch, (to - from) * cw, ch));
+    clusters.forEach(({ text: t, wide }, i) => {
       const cp = t.codePointAt(0)!;
-      if (cp > 32) this.drawInk(ctx, [this.glyphInk(t.length > (cp > 0xffff ? 2 : 1) ? t : '', cp, 0, wide, false, col, 0, foreground, 1)]);
-      col += wide ? 2 : 1;
-    }
+      const { col, row } = places[i];
+      if (cp > 32) this.drawInk(ctx, [this.glyphInk(t.length > (cp > 0xffff ? 2 : 1) ? t : '', cp, 0, wide, false, col, row * ch, foreground, 1)]);
+    });
     ctx.fillStyle = foreground;
-    ctx.fillRect(0, ch - 2 * this.line, cols * cw, this.line);
+    spans.forEach(([from, to], row) => ctx.fillRect(from * cw, (row + 1) * ch - 2 * this.line, (to - from) * cw, this.line));
     canvas.remove();
     canvas.style.display = '';
     return canvas;

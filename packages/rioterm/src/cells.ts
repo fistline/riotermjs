@@ -40,6 +40,46 @@ export const WIDE_SPACER = 2;
 // the bit keep drawing bases.
 export const CELL_HAS_CLUSTER = 1 << 23;
 
+/** Cells a tab in this column leaves blank behind it: stops are 8 apart. */
+const tabRest = (col: number): number => 7 - (col & 7);
+
+/**
+ * Tells the blanks that a tab passed from those that were written, cell by cell along a line. The tab was written at its
+ * column of the row, or, when the row was longer then, at its column of the whole line: it has the longer rest of the two.
+ */
+export class Tabs {
+  /** Blanks of the last tab that are still to come. */
+  passed = 0;
+  /** The same by its column of the whole line. */
+  private ofLine = 0;
+  /** Columns the line has on the rows above. */
+  private before = 0;
+
+  /** Whether the text of the cell at `col` is a blank the tab passed. */
+  took(text: string, col: number): boolean {
+    if (text === ' ') {
+      const mine = this.passed > 0;
+      if (mine) this.passed--;
+      if (this.ofLine > 0) this.ofLine--;
+      return mine;
+    }
+    this.ofLine = text === '\t' ? tabRest(this.before + col) : 0;
+    this.passed = text === '\t' ? Math.max(tabRest(col), this.ofLine) : 0;
+    return false;
+  }
+
+  /**
+   * The line goes on in the next row. `gap`: that one starts with a wide character, so the last of the `cols` columns of
+   * this row may be one in which it did not fit, and no part of the line; it is a part when the tab passed it. Returns
+   * what the column adds to the text.
+   */
+  wrap(cols: number, gap: 0 | 1): '' | ' ' {
+    const passedIt = !!gap && this.ofLine > 0;
+    this.before += passedIt ? cols : cols - gap;
+    return passedIt && !this.took(' ', cols - 1) ? ' ' : '';
+  }
+}
+
 export interface Selection {
   startLine: number;
   startCol: number;

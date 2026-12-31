@@ -67,6 +67,39 @@ describe('renderStaticRows', () => {
     expect(ul.style.backgroundColor.toLowerCase()).toBe(defaultTheme.foreground.toLowerCase());
   });
 
+  it('a tab takes the cells up to its stop, and is one character in the text', () => {
+    const frame = wireFrame('rows', {
+      cols: 20,
+      lines: [
+        { y: 0, id: 1, runs: [{ x: 0, text: 'a\t      b' }] },
+        // In colour: the blanks it passed have none, and are in another run or in none.
+        { y: 0, id: 2, runs: [{ x: 0, text: 'a\t', fg: '#010203' }, { x: 8, text: 'b' }] },
+        { y: 0, id: 3, runs: [{ x: 0, text: 'a\t', fg: '#010203' }, { x: 2, text: '      b' }] },
+      ],
+    });
+    const view = renderStaticRows(host(), frame);
+    expect(view.text()).toBe('a\tb\na\tb\na\tb');
+    for (const row of view.element.children) {
+      const boxes = [...row.querySelectorAll('span')].filter((s) => s.style.display === 'inline-block');
+      const cells = boxes.reduce((n, b) => n + Math.round(parseFloat(b.style.width) / 8.4), 0);
+      expect([row.textContent, cells]).toEqual(['a\tb', 7]);
+    }
+  });
+
+  it('text(): a wide character that did not fit leaves no blank, nor does a tab', () => {
+    const lines = ['abcdefghi', '한글', 'abcdefgh\t', '한글', 'x'.repeat(10), 'abcdef\t', '    z'].map((text, i) => {
+      const widths = [...text].map((c) => (c >= '가' ? 2 : 1));
+      return { y: 0, id: i, wrapped: [0, 2, 4, 5].includes(i), runs: [{ x: 0, text, widths }] };
+    });
+    // The last tab was written at column 16 of a longer row.
+    expect(renderStaticRows(host(), wireFrame('rows', { cols: 10, lines })).text()).toBe(`abcdefghi한글\nabcdefgh\t한글\n${'x'.repeat(10)}abcdef\tz`);
+    // Blanks of a tab in no run: what is drawn is what is copied.
+    const [red, next] = [{ x: 8, text: 'red' }, { x: 0, text: '한xyz\t       q', widths: [2, ...'xyz\t       q'].map((w) => (w === 2 ? 2 : 1)) }];
+    const el = host();
+    const text = renderStaticRows(el, wireFrame('rows', { cols: 12, lines: [{ y: 0, id: 0, wrapped: true, runs: [{ x: 0, text: 'a\t' }, red] }, { y: 1, id: 1, runs: [next] }] })).text();
+    expect([text, el.querySelector('[data-row-id="1"]')!.textContent]).toEqual(['a\tred한xyz\tq', '한xyz\tq']);
+  });
+
   it('text(): soft-wrapped rows join, trailing blanks drop', () => {
     const view = renderStaticRows(host(), bin);
     expect(view.text()).toBe(
